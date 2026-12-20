@@ -17,6 +17,10 @@ A Windows-focused launcher for running multiple official ChatGPT desktop instanc
 
 The manager does not read OAuth tokens, store ChatGPT credentials, decrypt HTTPS traffic, replace OpenAI endpoints, or change the Windows system proxy. Explicit proxy credentials can be stored for routes that require them.
 
+## Download site
+
+The public Rune download site is available at [rune.ing](https://rune.ing). Its static source lives in `website/` and links to the latest GitHub Release for Windows downloads.
+
 ## Build
 
 The project has no third-party Rust dependencies.
