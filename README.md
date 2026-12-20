@@ -10,12 +10,30 @@ A Windows-focused launcher for running multiple official ChatGPT desktop instanc
 - Supports direct, HTTP, SOCKS5, SSH dynamic SOCKS5, and Cloudflare Tunnel TCP routes.
 - Finds a Microsoft Store installation candidate with PowerShell on Windows.
 - Checks GitHub Releases and can download and replace a newer Rune build automatically.
-- Requests administrator approval through the Windows UAC manifest.
+- Runs as the normal user. An update asks for administrator approval (UAC) only when Rune's folder is not writable.
+- Sets up the Rune route from a single access key (`rune activate`), and starts ChatGPT from a one-button home page.
+- Sends ChatGPT through a local gateway on 127.0.0.1, so proxy passwords never appear in a command line or URL.
+- While a Rune-launched ChatGPT runs on Windows, routes the browser's ChatGPT sign-in pages through the same route with a PAC script, and restores the previous setting afterwards.
 - Uses the supplied dog illustration as the Windows application icon.
 - Offers a local browser control panel bound to 127.0.0.1.
 - Performs domain-aware HTTP CONNECT and SOCKS5 CONNECT checks through configured routes.
 
 The manager does not read OAuth tokens, store ChatGPT credentials, decrypt HTTPS traffic, replace OpenAI endpoints, or change the Windows system proxy. Explicit proxy credentials can be stored for routes that require them.
+
+## Access key
+
+A key such as `ABC-XXXX-XXXX-XXXX-XXXX` is all a user needs. Double-click `rune.exe`, paste the key on the home page, and press 启动 ChatGPT. From the command line:
+
+~~~text
+rune.exe activate ABC-XXXX-XXXX-XXXX-XXXX
+rune.exe launch main
+~~~
+
+The key is checked through `proxy.rune.ing` before it is saved. Each key is its own account on the proxy, so one key can be revoked without touching the others.
+
+## Browser sign-in
+
+The ChatGPT app opens its sign-in page in the default browser, which does not see the app's proxy settings. While ChatGPT runs from Rune, Rune sets the current user's automatic proxy configuration (PAC) URL to its local gateway. The PAC script sends only ChatGPT, OpenAI and sign-in provider sites through the route; every other site goes where it went before, including a manual system proxy. The previous value is saved first and restored when ChatGPT exits, or on Rune's next start if it was closed early. If the browser already uses another PAC script, Rune leaves it alone and says so.
 
 ## Download site
 

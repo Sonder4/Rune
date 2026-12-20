@@ -9,8 +9,18 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod gateway;
+mod sysproxy;
+
 const APP_NAME: &str = "Rune";
 const DEFAULT_UI_PORT: u16 = 8765;
+
+/// Route set up by `activate`: the Cloudflare Tunnel hostname that publishes the Rune
+/// proxy, and the proxy's address behind the tunnel. The access key is the password.
+const KEY_ROUTE_HOST: &str = "proxy.rune.ing";
+const KEY_ROUTE_DESTINATION: &str = "127.0.0.1:8444";
+const KEY_PROXY_ID: &str = "rune-key";
+const KEY_PROFILE_ID: &str = "main";
 
 #[derive(Clone, Debug)]
 struct AppConfig {
@@ -57,6 +67,9 @@ struct AccountProfile {
     proxy_id: Option<String>,
     enabled: bool,
     created_at: String,
+    /// false: start ChatGPT with its normal data folder. A single-account setup needs
+    /// this so the sign-in callback reaches the same running app.
+    isolated: bool,
 }
 
 impl AppConfig {
@@ -106,7 +119,11 @@ fn main() {
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        None | Some("help") | Some("--help") | Some("-h") => {
+        // Double-clicking rune.exe opens the control panel.
+        None => ui_command(&[]),
+        Some("activate") => activate_command(&args[1..]),
+        Some("selftest") => selftest_command(),
+        Some("help") | Some("--help") | Some("-h") => {
             print_usage();
             Ok(())
         }
@@ -131,7 +148,11 @@ fn print_usage() {
     println!(
         r#"{APP_NAME}
 
+Run without a command to open the control panel.
+
 Commands:
+  activate ACCESS-KEY
+      Set up the Rune route from an access key and check it.
   init
       Create the local configuration file.
   profile list
@@ -151,9 +172,11 @@ Commands:
   discover
   doctor
   ui [--port PORT]
+  selftest
 
-The UI listens on 127.0.0.1 only. Each launched profile receives its own
-user-data-dir and CODEX_HOME. Proxy settings are scoped to the child process.
+The UI listens on 127.0.0.1 only. Each isolated profile receives its own
+user-data-dir and CODEX_HOME. Proxy settings are scoped to the child process; on
+Windows the browser's ChatGPT sign-in pages use the same route while ChatGPT runs.
 No OAuth tokens are read, stored, or forwarded by this program.
 "#
     );
@@ -220,6 +243,7 @@ fn profile_command(args: &[String]) -> Result<(), String> {
                 proxy_id,
                 enabled: true,
                 created_at: now_string(),
+                isolated: true,
             });
             save_config(&path, &config)?;
             println!("Added profile '{id}'.");
@@ -346,12 +370,14 @@ fn launch_command(args: &[String]) -> Result<(), String> {
     let executable = optional_option(args, "--executable").map(PathBuf::from);
     let proxy_override = optional_option(args, "--proxy");
     let dry_run = args.iter().any(|arg| arg == "--dry-run");
+    sysproxy::recover_stale();
     launch_profile(
         &config,
         profile_id,
         proxy_override.as_deref(),
         executable,
         dry_run,
+        &|status| println!("{status}"),
     )
 }
 
@@ -526,18 +552,26 @@ fn download_update_asset(asset_url: &str) -> Result<PathBuf, String> {
 fn schedule_self_update(source: &Path, arguments: &[String]) -> Result<(), String> {
     let target = env::current_exe().map_err(|error| format!("locate Rune executable: {error}"))?;
     let script_path = env::temp_dir().join(format!("rune-update-{}.ps1", std::process::id()));
-    let script = r#"param([string]$Source,[string]$Target,[string[]]$Arguments)
+    // Rune runs without administrator rights. Only when its folder is not writable does
+    // the copy ask for approval through UAC; Rune itself restarts as the normal user.
+    let script = r#"param([string]$Source, [string]$Target, [Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments)
 Start-Sleep -Seconds 2
-Copy-Item -LiteralPath $Source -Destination $Target -Force
 $SourceDirectory = Split-Path -Parent $Source
 $TargetDirectory = Split-Path -Parent $Target
 $BundledCloudflared = Join-Path $SourceDirectory 'cloudflared.exe'
-if (Test-Path -LiteralPath $BundledCloudflared) {
-  Copy-Item -LiteralPath $BundledCloudflared -Destination (Join-Path $TargetDirectory 'cloudflared.exe') -Force
+$TargetCloudflared = Join-Path $TargetDirectory 'cloudflared.exe'
+try {
+  Copy-Item -LiteralPath $Source -Destination $Target -Force -ErrorAction Stop
+  if (Test-Path -LiteralPath $BundledCloudflared) { Copy-Item -LiteralPath $BundledCloudflared -Destination $TargetCloudflared -Force -ErrorAction Stop }
+} catch {
+  $q = { param($value) "'" + ($value -replace "'", "''") + "'" }
+  $copy = "Copy-Item -LiteralPath $(& $q $Source) -Destination $(& $q $Target) -Force; if (Test-Path -LiteralPath $(& $q $BundledCloudflared)) { Copy-Item -LiteralPath $(& $q $BundledCloudflared) -Destination $(& $q $TargetCloudflared) -Force }"
+  $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($copy))
+  try { Start-Process -FilePath powershell -Verb RunAs -Wait -ArgumentList "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded" } catch { }
 }
 Remove-Item -LiteralPath $Source -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
-Start-Process -FilePath $Target -ArgumentList $Arguments
+if ($Arguments -and $Arguments.Count -gt 0) { Start-Process -FilePath $Target -ArgumentList $Arguments } else { Start-Process -FilePath $Target }
 "#;
     fs::write(&script_path, script).map_err(|error| format!("write update helper: {error}"))?;
     Command::new("powershell")
@@ -638,15 +672,28 @@ fn ui_command(args: &[String]) -> Result<(), String> {
         .map(|value| value.parse::<u16>().map_err(|_| "--port must be a number"))
         .transpose()?
         .unwrap_or(config.ui_port);
+    let address = format!("http://127.0.0.1:{port}/");
+    if TcpStream::connect_timeout(
+        &SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_millis(300),
+    )
+    .is_ok()
+    {
+        println!("{APP_NAME} is already running: {address}");
+        open_browser(&address);
+        return Ok(());
+    }
+    sysproxy::recover_stale();
     maybe_auto_update(&config);
     let state = Arc::new(ServerState {
         config: Mutex::new(config),
         config_path: config_path()?,
         update_status: Mutex::new(String::from("Checking GitHub releases...")),
+        launch: Mutex::new(LaunchState::default()),
     });
     spawn_update_check(&state);
-    let address = format!("http://127.0.0.1:{port}/");
     println!("{APP_NAME} UI: {address}");
+    println!("Rune 正在运行。使用 ChatGPT 期间请不要关闭这个窗口。");
     open_browser(&address);
     serve_ui(state, port)
 }
@@ -657,6 +704,7 @@ fn launch_profile(
     proxy_override: Option<&str>,
     executable_override: Option<PathBuf>,
     dry_run: bool,
+    report: &dyn Fn(&str),
 ) -> Result<(), String> {
     let profile = config
         .profiles
@@ -666,86 +714,177 @@ fn launch_profile(
     if !profile.enabled {
         return Err(format!("profile '{profile_id}' is disabled"));
     }
-    fs::create_dir_all(&profile.user_data_dir)
-        .map_err(|error| format!("create user data directory: {error}"))?;
-    fs::create_dir_all(&profile.codex_home)
-        .map_err(|error| format!("create CODEX_HOME directory: {error}"))?;
+    if profile.isolated {
+        fs::create_dir_all(&profile.user_data_dir)
+            .map_err(|error| format!("create user data directory: {error}"))?;
+        fs::create_dir_all(&profile.codex_home)
+            .map_err(|error| format!("create CODEX_HOME directory: {error}"))?;
+    } else if !dry_run && chatgpt_running() {
+        return Err(String::from(
+            "ChatGPT 已经在运行（也可能缩在右下角的托盘里）。请先完全退出它，再从 Rune 启动，这样它才会走 Rune 的线路。",
+        ));
+    }
     let executable = executable_override
         .or_else(|| config.chatgpt_executable.clone())
         .or_else(discover_chatgpt)
         .ok_or_else(|| {
-            String::from("ChatGPT executable not found. Use --executable PATH or set chatgpt_executable in the config.")
+            String::from("没有找到官方 ChatGPT 桌面版。请先在 Microsoft Store 安装 OpenAI 发布的 ChatGPT，或用 --executable 指定 ChatGPT.exe。")
         })?;
 
     let proxy_id = proxy_override.or(profile.proxy_id.as_deref());
     let proxy = proxy_id.map(|id| find_proxy(config, id)).transpose()?;
-    let mut tunnel = None;
     let mut command = Command::new(&executable);
-    command
-        .arg(format!(
-            "--user-data-dir={}",
-            format!("{}", profile.user_data_dir.display())
-        ))
-        .env("CODEX_HOME", &profile.codex_home)
-        .env("CODEX_ELECTRON_USER_DATA_PATH", &profile.user_data_dir)
-        .stdin(Stdio::null());
+    if profile.isolated {
+        command
+            .arg(format!("--user-data-dir={}", profile.user_data_dir.display()))
+            .env("CODEX_HOME", &profile.codex_home)
+            .env("CODEX_ELECTRON_USER_DATA_PATH", &profile.user_data_dir);
+    }
+    command.stdin(Stdio::null());
+
+    // Released in reverse order when this function returns: browser setting first,
+    // then the local gateway, then the tunnel.
+    let mut _runtime = None;
+    let mut _gateway = None;
+    let mut _browser_route = None;
+    let mut browser_note = None;
     if let Some(proxy) = proxy {
+        report("正在连接线路…");
         let runtime = prepare_proxy(proxy)?;
-        tunnel = runtime.tunnel;
-        if let Some(chromium_proxy) = runtime.chromium_proxy {
-            command.arg(format!("--proxy-server={chromium_proxy}"));
+        if let Some(upstream) = runtime.upstream.clone() {
+            gateway::open(&upstream, "chatgpt.com", 443).map_err(|error| route_error(&error))?;
+            let gateway = gateway::start(upstream, &sysproxy::fallback_rule())?;
+            let endpoint = gateway.proxy_url();
+            command.arg(format!("--proxy-server={endpoint}"));
+            command.arg("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
+            command
+                .env("HTTP_PROXY", &endpoint)
+                .env("HTTPS_PROXY", &endpoint)
+                .env("ALL_PROXY", &endpoint)
+                .env("NO_PROXY", &proxy.no_proxy);
+            if !dry_run {
+                match sysproxy::apply(&gateway.pac_url()) {
+                    Ok(sysproxy::Applied::Routed(guard)) => _browser_route = Some(guard),
+                    Ok(sysproxy::Applied::Skipped(reason)) => browser_note = Some(reason),
+                    Err(error) => browser_note = Some(format!("浏览器登录页没有接入线路：{error}")),
+                }
+            }
+            _gateway = Some(gateway);
         }
-        for (key, value) in runtime.environment {
-            command.env(key, value);
-        }
+        _runtime = Some(runtime);
     }
 
     println!("Launching profile '{profile_id}'");
     println!("Command: {}", command_line_preview(&command));
     if dry_run {
-        drop(tunnel);
         return Ok(());
     }
+    report("正在启动 ChatGPT…");
     let mut child = command
         .spawn()
-        .map_err(|error| format!("launch ChatGPT: {error}"))?;
+        .map_err(|error| format!("启动 ChatGPT 失败：{error}"))?;
+    let started = match (&_gateway, &browser_note) {
+        (None, _) => String::from("ChatGPT 已启动（直连，没有使用线路）。"),
+        (Some(_), None) if cfg!(windows) => String::from(
+            "ChatGPT 已启动，正在走 Rune 线路。登录时打开的浏览器页面也会走这条线路。",
+        ),
+        (Some(_), None) => String::from("ChatGPT 已启动，正在走 Rune 线路。"),
+        (Some(_), Some(note)) => format!("ChatGPT 已启动，正在走 Rune 线路。注意：{note}"),
+    };
+    report(&started);
     let status = child
         .wait()
         .map_err(|error| format!("wait for ChatGPT: {error}"))?;
-    if let Some(mut tunnel) = tunnel {
-        let _ = tunnel.kill();
-        let _ = tunnel.wait();
-    }
     println!("ChatGPT exited with {status}.");
     Ok(())
 }
 
+fn route_error(error: &gateway::OpenError) -> String {
+    match error.kind {
+        gateway::OpenErrorKind::AuthRejected => String::from(
+            "线路拒绝了这个密钥：它可能输错了，或已经停用。",
+        ),
+        gateway::OpenErrorKind::Unreachable => {
+            format!("连不上 Rune 线路，请检查网络后重试（{}）", error.message)
+        }
+        gateway::OpenErrorKind::Refused => {
+            format!("线路已连上，但打不开 chatgpt.com（{}）", error.message)
+        }
+    }
+}
+
+fn chatgpt_running() -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    Command::new("tasklist")
+        .args(["/FI", "IMAGENAME eq ChatGPT.exe", "/NH"])
+        .output()
+        .map(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .to_ascii_lowercase()
+                .contains("chatgpt.exe")
+        })
+        .unwrap_or(false)
+}
+
+/// A prepared route: where the local gateway sends connections, and the tunnel process
+/// (SSH or cloudflared) that has to stay up meanwhile.
 struct ProxyRuntime {
-    chromium_proxy: Option<String>,
-    environment: BTreeMap<String, String>,
+    upstream: Option<gateway::Upstream>,
     tunnel: Option<Child>,
 }
 
+impl Drop for ProxyRuntime {
+    fn drop(&mut self) {
+        if let Some(tunnel) = self.tunnel.as_mut() {
+            let _ = tunnel.kill();
+            let _ = tunnel.wait();
+        }
+    }
+}
+
+fn free_local_port() -> u16 {
+    TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|listener| listener.local_addr())
+        .map(|address| address.port())
+        .unwrap_or(18084)
+}
+
+fn route_credentials(proxy: &ProxyProfile) -> Option<(String, String)> {
+    match (&proxy.proxy_username, &proxy.proxy_password) {
+        (Some(username), Some(password)) => Some((username.clone(), password.clone())),
+        _ => {
+            // Credentials written into the endpoint itself: scheme://user:password@host:port
+            let rest = proxy.endpoint.split_once("://").map(|(_, rest)| rest)?;
+            let (userinfo, _) = rest.split('/').next()?.rsplit_once('@')?;
+            let (username, password) = userinfo.split_once(':')?;
+            Some((String::from(username), String::from(password)))
+        }
+    }
+}
+
 fn prepare_proxy(proxy: &ProxyProfile) -> Result<ProxyRuntime, String> {
+    let credentials = route_credentials(proxy);
     match proxy.kind {
         ProxyKind::Direct => Ok(ProxyRuntime {
-            chromium_proxy: None,
-            environment: BTreeMap::new(),
+            upstream: None,
             tunnel: None,
         }),
-        ProxyKind::Http | ProxyKind::Socks5 => {
-            let endpoint = normalized_proxy_endpoint(proxy)?;
-            let mut environment = BTreeMap::new();
-            environment.insert(String::from("HTTP_PROXY"), endpoint.clone());
-            environment.insert(String::from("HTTPS_PROXY"), endpoint.clone());
-            environment.insert(String::from("ALL_PROXY"), endpoint.clone());
-            environment.insert(String::from("NO_PROXY"), proxy.no_proxy.clone());
-            Ok(ProxyRuntime {
-                chromium_proxy: Some(endpoint),
-                environment,
-                tunnel: None,
-            })
-        }
+        ProxyKind::Http => Ok(ProxyRuntime {
+            upstream: Some(gateway::Upstream::Http {
+                address: endpoint_host_port(&normalized_proxy_endpoint(proxy)?)?,
+                credentials,
+            }),
+            tunnel: None,
+        }),
+        ProxyKind::Socks5 => Ok(ProxyRuntime {
+            upstream: Some(gateway::Upstream::Socks5 {
+                address: endpoint_host_port(&normalized_proxy_endpoint(proxy)?)?,
+                credentials,
+            }),
+            tunnel: None,
+        }),
         ProxyKind::SshSocks5 => {
             let target = proxy
                 .ssh_target
@@ -764,27 +903,22 @@ fn prepare_proxy(proxy: &ProxyProfile) -> Result<ProxyRuntime, String> {
                 ssh.arg("-i").arg(identity_file);
             }
             ssh.arg(target).stdout(Stdio::null()).stderr(Stdio::null());
-            let mut tunnel = ssh
-                .spawn()
-                .map_err(|error| format!("start ssh tunnel: {error}"))?;
+            let runtime = ProxyRuntime {
+                upstream: Some(gateway::Upstream::Socks5 {
+                    address: format!("127.0.0.1:{port}"),
+                    credentials: None,
+                }),
+                tunnel: Some(
+                    ssh.spawn()
+                        .map_err(|error| format!("start ssh tunnel: {error}"))?,
+                ),
+            };
             if !wait_for_tcp("127.0.0.1", port, Duration::from_secs(5)) {
-                let _ = tunnel.kill();
-                let _ = tunnel.wait();
                 return Err(format!(
                     "SSH tunnel did not open 127.0.0.1:{port} within 5 seconds"
                 ));
             }
-            let endpoint = format!("socks5://127.0.0.1:{port}");
-            let mut environment = BTreeMap::new();
-            environment.insert(String::from("HTTP_PROXY"), endpoint.clone());
-            environment.insert(String::from("HTTPS_PROXY"), endpoint.clone());
-            environment.insert(String::from("ALL_PROXY"), endpoint.clone());
-            environment.insert(String::from("NO_PROXY"), proxy.no_proxy.clone());
-            Ok(ProxyRuntime {
-                chromium_proxy: Some(endpoint),
-                environment,
-                tunnel: Some(tunnel),
-            })
+            Ok(runtime)
         }
         ProxyKind::CloudflareTcp => {
             let hostname = normalize_domain(&proxy.endpoint)?;
@@ -792,9 +926,9 @@ fn prepare_proxy(proxy: &ProxyProfile) -> Result<ProxyRuntime, String> {
                 .cloudflare_destination
                 .as_deref()
                 .filter(|value| !value.trim().is_empty())
-                .unwrap_or("127.0.0.1:8444");
+                .unwrap_or(KEY_ROUTE_DESTINATION);
             let destination = endpoint_host_port(destination)?;
-            let port = proxy.ssh_local_port.unwrap_or(18084);
+            let port = proxy.ssh_local_port.unwrap_or_else(free_local_port);
             let mut cloudflared = Command::new(cloudflared_executable());
             cloudflared
                 .args([
@@ -807,34 +941,24 @@ fn prepare_proxy(proxy: &ProxyProfile) -> Result<ProxyRuntime, String> {
                     "--url",
                     &format!("127.0.0.1:{port}"),
                 ])
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            let mut tunnel = cloudflared
-                .spawn()
-                .map_err(|error| format!("start Cloudflare TCP bridge: {error}"))?;
-            if !wait_for_tcp("127.0.0.1", port, Duration::from_secs(8)) {
-                let _ = tunnel.kill();
-                let _ = tunnel.wait();
+            let runtime = ProxyRuntime {
+                upstream: Some(gateway::Upstream::Http {
+                    address: format!("127.0.0.1:{port}"),
+                    credentials,
+                }),
+                tunnel: Some(cloudflared.spawn().map_err(|error| {
+                    format!("start Cloudflare TCP bridge (cloudflared): {error}")
+                })?),
+            };
+            if !wait_for_tcp("127.0.0.1", port, Duration::from_secs(10)) {
                 return Err(format!(
-                    "Cloudflare TCP bridge did not open 127.0.0.1:{port} within 8 seconds"
+                    "Cloudflare TCP bridge did not open 127.0.0.1:{port} within 10 seconds"
                 ));
             }
-            let endpoint = proxy_endpoint_with_auth(
-                "http",
-                &format!("127.0.0.1:{port}"),
-                proxy.proxy_username.as_deref(),
-                proxy.proxy_password.as_deref(),
-            );
-            let mut environment = BTreeMap::new();
-            environment.insert(String::from("HTTP_PROXY"), endpoint.clone());
-            environment.insert(String::from("HTTPS_PROXY"), endpoint.clone());
-            environment.insert(String::from("ALL_PROXY"), endpoint.clone());
-            environment.insert(String::from("NO_PROXY"), proxy.no_proxy.clone());
-            Ok(ProxyRuntime {
-                chromium_proxy: Some(endpoint),
-                environment,
-                tunnel: Some(tunnel),
-            })
+            Ok(runtime)
         }
     }
 }
@@ -854,34 +978,6 @@ fn cloudflared_executable() -> PathBuf {
         }
     }
     PathBuf::from(executable_name)
-}
-
-fn proxy_endpoint_with_auth(
-    scheme: &str,
-    address: &str,
-    username: Option<&str>,
-    password: Option<&str>,
-) -> String {
-    match (username, password) {
-        (Some(username), Some(password)) => format!(
-            "{scheme}://{}:{}@{address}",
-            percent_encode(username),
-            percent_encode(password)
-        ),
-        _ => format!("{scheme}://{address}"),
-    }
-}
-
-fn percent_encode(value: &str) -> String {
-    let mut encoded = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-            encoded.push(byte as char);
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    encoded
 }
 
 fn normalized_proxy_endpoint(proxy: &ProxyProfile) -> Result<String, String> {
@@ -905,99 +1001,19 @@ fn normalized_proxy_endpoint(proxy: &ProxyProfile) -> Result<String, String> {
 }
 
 fn test_proxy(proxy: &ProxyProfile, domain: Option<&str>) -> Result<String, String> {
-    if let Some(domain) = domain {
-        return test_route(proxy, domain);
-    }
-    if proxy.kind == ProxyKind::Direct {
-        return Ok(String::from(
-            "direct mode is selected, so there is no proxy endpoint to test",
-        ));
-    }
-    if proxy.kind == ProxyKind::SshSocks5 {
-        let runtime = prepare_proxy(proxy)?;
-        let local = proxy.ssh_local_port.unwrap_or(10808);
-        let mut tunnel = runtime.tunnel;
-        let result = if wait_for_tcp("127.0.0.1", local, Duration::from_secs(1)) {
-            format!("SSH SOCKS5 tunnel is reachable at 127.0.0.1:{local}")
-        } else {
-            format!("SSH SOCKS5 tunnel is not reachable at 127.0.0.1:{local}")
-        };
-        if let Some(ref mut tunnel) = tunnel {
-            let _ = tunnel.kill();
-            let _ = tunnel.wait();
-        }
-        return Ok(result);
-    }
-    if proxy.kind == ProxyKind::CloudflareTcp {
-        let runtime = prepare_proxy(proxy)?;
-        let local = proxy.ssh_local_port.unwrap_or(18084);
-        let result = if wait_for_tcp("127.0.0.1", local, Duration::from_secs(1)) {
-            format!("Cloudflare TCP bridge is reachable at 127.0.0.1:{local}")
-        } else {
-            format!("Cloudflare TCP bridge is not reachable at 127.0.0.1:{local}")
-        };
-        if let Some(mut tunnel) = runtime.tunnel {
-            let _ = tunnel.kill();
-            let _ = tunnel.wait();
-        }
-        return Ok(result);
-    }
-    let endpoint = normalized_proxy_endpoint(proxy)?;
-    let address = endpoint_host_port(&endpoint)?;
-    if wait_for_socket(&address, Duration::from_secs(5)) {
-        Ok(format!("TCP endpoint {address} is reachable"))
-    } else {
-        Ok(format!("TCP endpoint {address} is not reachable"))
-    }
-}
-
-fn test_route(proxy: &ProxyProfile, domain: &str) -> Result<String, String> {
-    let domain = normalize_domain(domain)?;
-    match proxy.kind {
-        ProxyKind::Direct => {
-            let address = format!("{domain}:443");
-            open_socket(&address, Duration::from_secs(8))?;
+    let domain = match domain {
+        Some(domain) => normalize_domain(domain)?,
+        None => String::from("chatgpt.com"),
+    };
+    let runtime = prepare_proxy(proxy)?;
+    match &runtime.upstream {
+        None => {
+            open_socket(&format!("{domain}:443"), Duration::from_secs(8))?;
             Ok(format!("direct TCP connection to {domain}:443 succeeded"))
         }
-        ProxyKind::Http => {
-            let endpoint = normalized_proxy_endpoint(proxy)?;
-            let address = endpoint_host_port(&endpoint)?;
-            let mut stream = open_socket(&address, Duration::from_secs(8))?;
-            http_proxy_connect(&mut stream, &domain, proxy_credentials(proxy))?;
-            Ok(format!("HTTP proxy connected to {domain}:443"))
-        }
-        ProxyKind::Socks5 => {
-            let endpoint = normalized_proxy_endpoint(proxy)?;
-            let address = endpoint_host_port(&endpoint)?;
-            let stream = open_socket(&address, Duration::from_secs(8))?;
-            socks5_connect(stream, &domain, proxy_credentials(proxy))?;
-            Ok(format!("SOCKS5 proxy connected to {domain}:443"))
-        }
-        ProxyKind::SshSocks5 => {
-            let runtime = prepare_proxy(proxy)?;
-            let local = proxy.ssh_local_port.unwrap_or(10808);
-            let address = format!("127.0.0.1:{local}");
-            let result = open_socket(&address, Duration::from_secs(8))
-                .and_then(|stream| socks5_connect(stream, &domain, proxy_credentials(proxy)));
-            if let Some(mut tunnel) = runtime.tunnel {
-                let _ = tunnel.kill();
-                let _ = tunnel.wait();
-            }
-            result.map(|_| format!("SSH SOCKS5 tunnel connected to {domain}:443"))
-        }
-        ProxyKind::CloudflareTcp => {
-            let runtime = prepare_proxy(proxy)?;
-            let local = proxy.ssh_local_port.unwrap_or(18084);
-            let address = format!("127.0.0.1:{local}");
-            let result = open_socket(&address, Duration::from_secs(8)).and_then(|mut stream| {
-                http_proxy_connect(&mut stream, &domain, proxy_credentials(proxy))
-            });
-            if let Some(mut tunnel) = runtime.tunnel {
-                let _ = tunnel.kill();
-                let _ = tunnel.wait();
-            }
-            result.map(|_| format!("Cloudflare TCP bridge connected to {domain}:443"))
-        }
+        Some(upstream) => gateway::open(upstream, &domain, 443)
+            .map(|_| format!("{} route connected to {domain}:443", proxy.kind.as_str()))
+            .map_err(|error| error.message),
     }
 }
 
@@ -1033,147 +1049,6 @@ fn normalize_domain(value: &str) -> Result<String, String> {
         return Err(format!("invalid test domain '{value}'"));
     }
     Ok(String::from(host))
-}
-
-fn http_proxy_connect(
-    stream: &mut TcpStream,
-    domain: &str,
-    credentials: Option<(&str, &str)>,
-) -> Result<(), String> {
-    let authorization = credentials
-        .map(|(username, password)| {
-            format!(
-                "Proxy-Authorization: Basic {}\r\n",
-                base64_encode(format!("{username}:{password}").as_bytes())
-            )
-        })
-        .unwrap_or_default();
-    let request = format!(
-        "CONNECT {domain}:443 HTTP/1.1\r\nHost: {domain}:443\r\n{authorization}Proxy-Connection: Keep-Alive\r\n\r\n"
-    );
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|error| format!("write HTTP CONNECT: {error}"))?;
-    let mut response = [0_u8; 4096];
-    let length = stream
-        .read(&mut response)
-        .map_err(|error| format!("read HTTP CONNECT response: {error}"))?;
-    let response = String::from_utf8_lossy(&response[..length]);
-    let status_line = response.lines().next().unwrap_or_default();
-    if status_line.contains(" 200 ") {
-        Ok(())
-    } else {
-        Err(format!("HTTP proxy rejected CONNECT with '{status_line}'"))
-    }
-}
-
-fn socks5_connect(
-    mut stream: TcpStream,
-    domain: &str,
-    credentials: Option<(&str, &str)>,
-) -> Result<(), String> {
-    let greeting = if credentials.is_some() {
-        [5, 2, 0, 2]
-    } else {
-        [5, 1, 0, 0]
-    };
-    stream
-        .write_all(&greeting[..if credentials.is_some() { 4 } else { 3 }])
-        .map_err(|error| format!("write SOCKS5 greeting: {error}"))?;
-    let mut greeting = [0_u8; 2];
-    stream
-        .read_exact(&mut greeting)
-        .map_err(|error| format!("read SOCKS5 greeting: {error}"))?;
-    if greeting[0] != 5 {
-        return Err(format!(
-            "SOCKS5 proxy selected unsupported method {}",
-            greeting[1]
-        ));
-    }
-    if let Some((username, password)) = credentials {
-        if greeting[1] != 2 {
-            return Err(format!(
-                "SOCKS5 proxy selected unsupported method {}",
-                greeting[1]
-            ));
-        }
-        if username.len() > 255 || password.len() > 255 {
-            return Err(String::from("SOCKS5 credentials are longer than 255 bytes"));
-        }
-        let mut authentication = Vec::with_capacity(username.len() + password.len() + 3);
-        authentication.push(1);
-        authentication.push(username.len() as u8);
-        authentication.extend(username.as_bytes());
-        authentication.push(password.len() as u8);
-        authentication.extend(password.as_bytes());
-        stream
-            .write_all(&authentication)
-            .map_err(|error| format!("write SOCKS5 authentication: {error}"))?;
-        let mut authentication_response = [0_u8; 2];
-        stream
-            .read_exact(&mut authentication_response)
-            .map_err(|error| format!("read SOCKS5 authentication response: {error}"))?;
-        if authentication_response != [1, 0] {
-            return Err(String::from("SOCKS5 proxy rejected username and password"));
-        }
-    } else if greeting[1] != 0 {
-        return Err(format!(
-            "SOCKS5 proxy selected unsupported method {}",
-            greeting[1]
-        ));
-    }
-    let domain_bytes = domain.as_bytes();
-    if domain_bytes.len() > 255 {
-        return Err(String::from("test domain is longer than 255 bytes"));
-    }
-    let mut request = Vec::with_capacity(domain_bytes.len() + 7);
-    request.extend([5, 1, 0, 3, domain_bytes.len() as u8]);
-    request.extend(domain_bytes);
-    request.extend([1, 187]);
-    stream
-        .write_all(&request)
-        .map_err(|error| format!("write SOCKS5 CONNECT: {error}"))?;
-    let mut header = [0_u8; 4];
-    stream
-        .read_exact(&mut header)
-        .map_err(|error| format!("read SOCKS5 CONNECT response: {error}"))?;
-    if header[1] != 0 {
-        return Err(format!(
-            "SOCKS5 proxy rejected CONNECT with reply {}",
-            header[1]
-        ));
-    }
-    let address_length = match header[3] {
-        1 => 4,
-        3 => {
-            let mut length = [0_u8; 1];
-            stream
-                .read_exact(&mut length)
-                .map_err(|error| format!("read SOCKS5 domain response: {error}"))?;
-            length[0] as usize
-        }
-        4 => 16,
-        other => {
-            return Err(format!(
-                "SOCKS5 proxy returned unknown address type {other}"
-            ))
-        }
-    };
-    let mut address = vec![0_u8; address_length + 2];
-    stream
-        .read_exact(&mut address)
-        .map_err(|error| format!("read SOCKS5 address response: {error}"))?;
-    Ok(())
-}
-
-fn proxy_credentials(proxy: &ProxyProfile) -> Option<(&str, &str)> {
-    match (
-        proxy.proxy_username.as_deref(),
-        proxy.proxy_password.as_deref(),
-    ) {
-        (Some(username), Some(password)) => Some((username, password)),
-        _ => None,
-    }
 }
 
 fn base64_encode(bytes: &[u8]) -> String {
@@ -1257,6 +1132,215 @@ fn wait_for_socket(address: &str, timeout: Duration) -> bool {
 
 fn wait_for_tcp(host: &str, port: u16, timeout: Duration) -> bool {
     wait_for_socket(&format!("{host}:{port}"), timeout)
+}
+
+/// Splits an access key such as `ABC-XXXX-XXXX-XXXX-XXXX` into the route's user name
+/// (first two groups) and password (the whole key).
+fn parse_access_key(raw: &str) -> Result<(String, String), String> {
+    let key: String = raw
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .map(|character| match character {
+            '—' | '–' | '－' | '‐' | '_' => '-',
+            other => other.to_ascii_uppercase(),
+        })
+        .collect();
+    let parts: Vec<&str> = key.split('-').collect();
+    let valid = parts.len() == 5
+        && (2..=8).contains(&parts[0].len())
+        && parts.iter().all(|part| part.chars().all(|c| c.is_ascii_alphanumeric()))
+        && parts[1..].iter().all(|part| part.len() == 4);
+    if !valid {
+        return Err(String::from(
+            "密钥格式不对。它由 5 段组成，像 ABC-XXXX-XXXX-XXXX-XXXX 这样。",
+        ));
+    }
+    Ok((format!("{}-{}", parts[0], parts[1]), key))
+}
+
+fn key_activated(config: &AppConfig) -> bool {
+    config
+        .proxies
+        .iter()
+        .any(|proxy| proxy.id == KEY_PROXY_ID && proxy.proxy_password.is_some())
+        && config
+            .profiles
+            .iter()
+            .any(|profile| profile.id == KEY_PROFILE_ID)
+}
+
+/// Checks the key against the Rune route and returns a config that uses it.
+fn activate_key(config: &AppConfig, config_dir: &Path, raw_key: &str) -> Result<AppConfig, String> {
+    let (username, key) = parse_access_key(raw_key)?;
+    let proxy = ProxyProfile {
+        id: String::from(KEY_PROXY_ID),
+        name: String::from("Rune route"),
+        kind: ProxyKind::CloudflareTcp,
+        endpoint: String::from(KEY_ROUTE_HOST),
+        ssh_target: None,
+        ssh_local_port: None,
+        cloudflare_destination: Some(String::from(KEY_ROUTE_DESTINATION)),
+        proxy_username: Some(username),
+        proxy_password: Some(key),
+        identity_file: None,
+        no_proxy: String::from("127.0.0.1,localhost"),
+    };
+    let runtime = prepare_proxy(&proxy)
+        .map_err(|error| format!("连不上 Rune 线路，请检查网络后重试（{error}）"))?;
+    let upstream = runtime
+        .upstream
+        .clone()
+        .ok_or_else(|| String::from("the Rune route has no upstream"))?;
+    gateway::open(&upstream, "chatgpt.com", 443).map_err(|error| match error.kind {
+        gateway::OpenErrorKind::AuthRejected => {
+            String::from("这个密钥无效或已经停用。请检查有没有输错。")
+        }
+        _ => route_error(&error),
+    })?;
+    drop(runtime);
+
+    let mut config = config.clone();
+    config.proxies.retain(|existing| existing.id != KEY_PROXY_ID);
+    config.proxies.push(proxy);
+    config.profiles.retain(|existing| existing.id != KEY_PROFILE_ID);
+    let root = config_dir.join("profiles").join(KEY_PROFILE_ID);
+    config.profiles.push(AccountProfile {
+        id: String::from(KEY_PROFILE_ID),
+        name: String::from("ChatGPT"),
+        user_data_dir: root.join("user-data"),
+        codex_home: root.join("codex-home"),
+        proxy_id: Some(String::from(KEY_PROXY_ID)),
+        enabled: true,
+        created_at: now_string(),
+        isolated: false,
+    });
+    Ok(config)
+}
+
+fn activate_command(args: &[String]) -> Result<(), String> {
+    let key = args
+        .first()
+        .ok_or_else(|| String::from("activate requires the access key"))?;
+    let path = config_path()?;
+    let directory = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    println!("Checking the key through {KEY_ROUTE_HOST}...");
+    let config = activate_key(&load_config()?, &directory, key)?;
+    save_config(&path, &config)?;
+    println!("激活成功。打开 Rune 点「启动 ChatGPT」，或运行 rune launch {KEY_PROFILE_ID}。");
+    Ok(())
+}
+
+/// Checks the local gateway and, on Windows, the browser setting round trip.
+fn selftest_command() -> Result<(), String> {
+    let mut failures = 0;
+    let mut check = |name: &str, result: Result<String, String>| match result {
+        Ok(detail) => println!("PASS {name}: {detail}"),
+        Err(error) => {
+            failures += 1;
+            println!("FAIL {name}: {error}");
+        }
+    };
+    let exchange = |address: &str, request: &str| -> Result<String, String> {
+        let mut stream = open_socket(address, Duration::from_secs(20))?;
+        stream
+            .write_all(request.as_bytes())
+            .map_err(|error| format!("write: {error}"))?;
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer);
+        Ok(String::from_utf8_lossy(&answer).into_owned())
+    };
+    let gateway = gateway::start(gateway::Upstream::Direct, "DIRECT")?;
+    let address = format!("127.0.0.1:{}", gateway.port);
+    check(
+        "pac",
+        exchange(&address, "GET /rune.pac HTTP/1.1\r\nHost: localhost\r\n\r\n").and_then(|pac| {
+            if pac.contains("\"chatgpt.com\"")
+                && pac.contains(&format!("PROXY 127.0.0.1:{}", gateway.port))
+            {
+                Ok(String::from("served"))
+            } else {
+                Err(format!("unexpected PAC: {}", pac.lines().next().unwrap_or_default()))
+            }
+        }),
+    );
+    check(
+        "http-connect",
+        open_socket(&address, Duration::from_secs(20)).and_then(|mut stream| {
+            stream
+                .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+                .map_err(|error| format!("write: {error}"))?;
+            let mut reply = [0_u8; 64];
+            let length = stream.read(&mut reply).map_err(|error| format!("read: {error}"))?;
+            let line = String::from_utf8_lossy(&reply[..length]).into_owned();
+            if line.contains(" 200 ") {
+                Ok(String::from("tunnel opened"))
+            } else {
+                Err(line)
+            }
+        }),
+    );
+    check(
+        "plain-http",
+        exchange(&address, "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n").and_then(
+            |answer| {
+                let line = answer.lines().next().unwrap_or_default().to_string();
+                if line.starts_with("HTTP/1.") { Ok(line) } else { Err(line) }
+            },
+        ),
+    );
+    check(
+        "socks5",
+        gateway::open(
+            &gateway::Upstream::Socks5 {
+                address: address.clone(),
+                credentials: None,
+            },
+            "example.com",
+            80,
+        )
+        .map_err(|error| error.message)
+        .and_then(|mut stream| {
+            stream
+                .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+                .map_err(|error| format!("write: {error}"))?;
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+            let mut answer = Vec::new();
+            let _ = stream.read_to_end(&mut answer);
+            let line = String::from_utf8_lossy(&answer).lines().next().unwrap_or_default().to_string();
+            if line.starts_with("HTTP/1.") { Ok(line) } else { Err(line) }
+        }),
+    );
+    if cfg!(windows) {
+        check(
+            "browser-pac",
+            (|| {
+                let before = sysproxy::read()?;
+                match sysproxy::apply(&gateway.pac_url())? {
+                    sysproxy::Applied::Routed(guard) => {
+                        let during = sysproxy::read()?;
+                        if during.auto_config_url != gateway.pac_url() {
+                            return Err(format!("PAC URL is '{}'", during.auto_config_url));
+                        }
+                        drop(guard);
+                        let after = sysproxy::read()?;
+                        if after.auto_config_url != before.auto_config_url {
+                            return Err(format!("not restored: '{}'", after.auto_config_url));
+                        }
+                        Ok(String::from("set while running and restored afterwards"))
+                    }
+                    sysproxy::Applied::Skipped(reason) => Ok(format!("skipped: {reason}")),
+                }
+            })(),
+        );
+    }
+    if failures > 0 {
+        Err(format!("{failures} self-test check(s) failed"))
+    } else {
+        Ok(())
+    }
 }
 
 fn find_proxy<'a>(config: &'a AppConfig, id: &str) -> Result<&'a ProxyProfile, String> {
@@ -1388,6 +1472,7 @@ fn serialize_config(config: &AppConfig) -> String {
         ));
         out.push_str(&format!("enabled={}\n", profile.enabled));
         out.push_str(&format!("created_at={}\n", escape(&profile.created_at)));
+        out.push_str(&format!("isolated={}\n", profile.isolated));
     }
     out
 }
@@ -1428,6 +1513,9 @@ fn parse_config(text: &str) -> Result<AppConfig, String> {
                         .map(|value| value == "true")
                         .unwrap_or(true),
                     created_at: optional_value(values, "created_at").unwrap_or_else(now_string),
+                    isolated: optional_value(values, "isolated")
+                        .map(|value| value != "false")
+                        .unwrap_or(true),
                 });
             }
         } else {
@@ -1564,21 +1652,33 @@ fn now_string() -> String {
 }
 
 fn discover_chatgpt() -> Option<PathBuf> {
-    if cfg!(windows) {
-        let script = r#"$package = Get-AppxPackage -Name 'OpenAI.ChatGPT' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($package) { $candidate = Get-ChildItem -LiteralPath $package.InstallLocation -Filter 'ChatGPT.exe' -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1; if ($candidate) { $candidate.FullName } }"#;
-        let output = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                script,
-            ])
-            .output()
-            .ok()?;
-        let path = format!("{}", String::from_utf8_lossy(&output.stdout).trim());
+    if !cfg!(windows) {
+        return None;
+    }
+    let script = r#"$package = Get-AppxPackage -Name 'OpenAI.ChatGPT' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($package) { $candidate = Get-ChildItem -LiteralPath $package.InstallLocation -Filter 'ChatGPT.exe' -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1; if ($candidate) { $candidate.FullName } }"#;
+    if let Ok(output) = Command::new("powershell")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .output()
+    {
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if !path.is_empty() {
             return Some(PathBuf::from(path));
+        }
+    }
+    // Installer builds outside the Microsoft Store.
+    for base in [env::var_os("LOCALAPPDATA"), env::var_os("ProgramFiles")]
+        .into_iter()
+        .flatten()
+    {
+        for relative in [
+            r"Programs\ChatGPT\ChatGPT.exe",
+            r"ChatGPT\ChatGPT.exe",
+            r"OpenAI\ChatGPT\ChatGPT.exe",
+        ] {
+            let candidate = PathBuf::from(&base).join(relative);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     None
@@ -1617,6 +1717,14 @@ struct ServerState {
     config: Mutex<AppConfig>,
     config_path: PathBuf,
     update_status: Mutex<String>,
+    launch: Mutex<LaunchState>,
+}
+
+#[derive(Default)]
+struct LaunchState {
+    running: bool,
+    ok: bool,
+    status: String,
 }
 
 fn serve_ui(state: Arc<ServerState>, port: u16) -> Result<(), String> {
@@ -1685,7 +1793,69 @@ fn handle_http(mut stream: TcpStream, state: Arc<ServerState>) -> Result<(), Str
     };
 
     match (method, path) {
-        ("GET", "/") => write_response(&mut stream, 200, "text/html; charset=utf-8", UI_HTML),
+        ("GET", "/") => write_response(&mut stream, 200, "text/html; charset=utf-8", HOME_HTML),
+        ("GET", "/advanced") => {
+            write_response(&mut stream, 200, "text/html; charset=utf-8", UI_HTML)
+        }
+        ("GET", "/api/home") => {
+            let activated = state
+                .config
+                .lock()
+                .map(|config| key_activated(&config))
+                .unwrap_or(false);
+            let (running, ok, status) = state
+                .launch
+                .lock()
+                .map(|launch| (launch.running, launch.ok, launch.status.clone()))
+                .unwrap_or_default();
+            let update = state
+                .update_status
+                .lock()
+                .map(|status| status.clone())
+                .unwrap_or_default();
+            let json = format!(
+                r#"{{"activated":{activated},"running":{running},"ok":{ok},"status":"{}","version":"{}","update":"{}"}}"#,
+                json_escape(&status),
+                env!("CARGO_PKG_VERSION"),
+                json_escape(&update)
+            );
+            write_response(&mut stream, 200, "application/json; charset=utf-8", &json)
+        }
+        ("POST", "/api/activate") => {
+            let fields = parse_form(&body);
+            let key = fields.get("key").cloned().unwrap_or_default();
+            let result = state
+                .config
+                .lock()
+                .map(|config| config.clone())
+                .map_err(|_| String::from("config lock poisoned"))
+                .and_then(|current| {
+                    let directory = state
+                        .config_path
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .to_path_buf();
+                    let updated = activate_key(&current, &directory, &key)?;
+                    save_config(&state.config_path, &updated)?;
+                    if let Ok(mut config) = state.config.lock() {
+                        *config = updated;
+                    }
+                    Ok(String::from("激活成功，线路已经可以使用。"))
+                });
+            api_result(&mut stream, result)
+        }
+        ("POST", "/api/close-chatgpt") => {
+            let result = if cfg!(windows) {
+                Command::new("taskkill")
+                    .args(["/IM", "ChatGPT.exe", "/T", "/F"])
+                    .output()
+                    .map(|_| String::from("已关闭正在运行的 ChatGPT，现在可以从 Rune 启动了。"))
+                    .map_err(|error| format!("关闭 ChatGPT 失败：{error}"))
+            } else {
+                Err(String::from("only available on Windows"))
+            };
+            api_result(&mut stream, result)
+        }
         ("GET", "/api/state") => {
             let config = state
                 .config
@@ -1713,18 +1883,55 @@ fn handle_http(mut stream: TcpStream, state: Arc<ServerState>) -> Result<(), Str
                 .get("proxy_id")
                 .filter(|value| !value.is_empty())
                 .cloned();
+            {
+                let mut launch = state
+                    .launch
+                    .lock()
+                    .map_err(|_| String::from("launch lock poisoned"))?;
+                if launch.running {
+                    return api_result(
+                        &mut stream,
+                        Err(String::from("ChatGPT 已经通过 Rune 在运行了。")),
+                    );
+                }
+                *launch = LaunchState {
+                    running: true,
+                    ok: true,
+                    status: String::from("正在准备…"),
+                };
+            }
             let state_for_launch = Arc::clone(&state);
             thread::spawn(move || {
+                let set = |status: &str, ok: bool, running: bool| {
+                    if let Ok(mut launch) = state_for_launch.launch.lock() {
+                        *launch = LaunchState {
+                            running,
+                            ok,
+                            status: String::from(status),
+                        };
+                    }
+                };
                 let config = state_for_launch
                     .config
                     .lock()
                     .ok()
                     .map(|config| config.clone());
-                if let Some(config) = config {
-                    if let Err(error) =
-                        launch_profile(&config, &profile_id, proxy_id.as_deref(), None, false)
-                    {
+                let result = match config {
+                    Some(config) => launch_profile(
+                        &config,
+                        &profile_id,
+                        proxy_id.as_deref(),
+                        None,
+                        false,
+                        &|status| set(status, true, true),
+                    ),
+                    None => Err(String::from("config lock poisoned")),
+                };
+                match result {
+                    Ok(()) => set("ChatGPT 已退出。需要时再点「启动 ChatGPT」。", true, false),
+                    Err(error) => {
                         eprintln!("UI launch error: {error}");
+                        set(&error, false, false);
                     }
                 }
             });
@@ -1828,6 +2035,7 @@ fn add_profile_from_form(
         proxy_id,
         enabled: true,
         created_at: now_string(),
+        isolated: true,
     });
     save_config(&state.config_path, &config)?;
     Ok(format!("profile '{id}' added"))
@@ -2055,6 +2263,107 @@ fn json_escape(value: &str) -> String {
         .replace('\n', "\n")
         .replace('\r', "\r")
 }
+
+/// First page: enter the access key once, then start ChatGPT with one button.
+const HOME_HTML: &str = r##"<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rune</title>
+  <style>
+    :root { color-scheme: dark; font-family: "Microsoft YaHei UI", "PingFang SC", ui-sans-serif, system-ui, sans-serif; background: #101318; color: #eef2f6; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: radial-gradient(circle at 20% 0%, #243248 0, #101318 42rem); }
+    main { width: min(560px, calc(100vw - 32px)); padding: 40px 0; }
+    h1 { margin: 0 0 6px; font-size: 2.6rem; letter-spacing: -0.03em; }
+    .lead { margin: 0 0 26px; color: #a8b3c2; }
+    .card { background: rgba(25, 30, 40, .9); border: 1px solid #2e394b; border-radius: 18px; padding: 24px; }
+    label { display: block; font-weight: 700; margin-bottom: 10px; }
+    input { width: 100%; padding: 14px 16px; border-radius: 12px; border: 1px solid #3a4760; background: #0d1117; color: #eef2f6; font: 600 1.05rem ui-monospace, Consolas, monospace; letter-spacing: .06em; }
+    input:focus { outline: 2px solid #88a6ff; outline-offset: 2px; }
+    button { min-height: 48px; padding: 0 22px; border: 0; border-radius: 12px; font: inherit; font-weight: 700; cursor: pointer; }
+    button:disabled { opacity: .55; cursor: default; }
+    .primary { width: 100%; margin-top: 16px; background: #88a6ff; color: #0d1220; font-size: 1.05rem; }
+    .secondary { margin-top: 12px; background: #2a3446; color: #eef2f6; }
+    #status { min-height: 1.5em; margin: 16px 0 0; line-height: 1.6; }
+    .good { color: #9fdbb4; } .bad { color: #ff9c9c; } .info { color: #c8d2df; }
+    ol { margin: 20px 0 0; padding-left: 1.3em; color: #a8b3c2; line-height: 1.75; }
+    .links { margin-top: 22px; display: flex; gap: 18px; flex-wrap: wrap; font-size: .9rem; }
+    .links a, .links button { color: #88a6ff; background: none; padding: 0; min-height: 0; font-weight: 600; text-decoration: none; }
+    #ver { margin-top: 18px; color: #6f7b8c; font-size: .8rem; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Rune</h1>
+  <p class="lead">用密钥连上 Rune 线路，再从这里启动 ChatGPT。</p>
+  <section class="card" id="activate" hidden>
+    <form id="key-form">
+      <label for="key">输入密钥</label>
+      <input id="key" name="key" autocomplete="off" spellcheck="false" placeholder="ABC-XXXX-XXXX-XXXX-XXXX" required>
+      <button class="primary" id="activate-btn" type="submit">激活</button>
+    </form>
+  </section>
+  <section class="card" id="ready" hidden>
+    <button class="primary" id="launch" type="button">启动 ChatGPT</button>
+    <button class="secondary" id="close" type="button" hidden>关闭正在运行的 ChatGPT</button>
+    <ol>
+      <li>第一次启动后，在 ChatGPT 里用你自己的账号登录。登录页会在浏览器里打开，它也走这条线路。</li>
+      <li>使用 ChatGPT 期间，不要关闭 Rune 的黑色窗口。</li>
+      <li>只有 ChatGPT 和它的登录页走这条线路，其他网站和软件照常。</li>
+    </ol>
+  </section>
+  <p id="status" role="status"></p>
+  <div class="links">
+    <button type="button" id="change-key" hidden>更换密钥</button>
+    <a href="/advanced">高级设置</a>
+  </div>
+  <div id="ver"></div>
+</main>
+<script>
+const $ = selector => document.querySelector(selector);
+let busy = false, changingKey = false;
+const say = (text, kind) => { $('#status').textContent = text || ''; $('#status').className = kind || 'info'; };
+const post = async (url, data) => (await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: new URLSearchParams(data || {})})).json();
+async function refresh() {
+  let home;
+  try { home = await (await fetch('/api/home')).json(); } catch { say('Rune 已经关闭。请重新打开 rune.exe。', 'bad'); return; }
+  $('#activate').hidden = home.activated && !changingKey;
+  $('#ready').hidden = !home.activated || changingKey;
+  $('#change-key').hidden = !home.activated || changingKey;
+  $('#launch').disabled = home.running || busy;
+  $('#launch').textContent = home.running ? 'ChatGPT 运行中' : '启动 ChatGPT';
+  $('#close').hidden = !(home.status || '').includes('已经在运行');
+  if (!busy && home.status) say(home.status, home.ok ? 'good' : 'bad');
+  $('#ver').textContent = 'Rune v' + home.version + (home.update ? ' · ' + home.update : '');
+}
+$('#key-form').onsubmit = async event => {
+  event.preventDefault();
+  busy = true; $('#activate-btn').disabled = true;
+  say('正在检查密钥，大约需要十几秒…', 'info');
+  try {
+    const result = await post('/api/activate', {key: $('#key').value});
+    say(result.message, result.ok ? 'good' : 'bad');
+    if (result.ok) { changingKey = false; $('#key').value = ''; }
+  } catch { say('Rune 没有响应，请重新打开 rune.exe。', 'bad'); }
+  busy = false; $('#activate-btn').disabled = false;
+  refresh();
+};
+$('#launch').onclick = async () => {
+  busy = true; $('#launch').disabled = true; say('正在连接线路…', 'info');
+  const result = await post('/api/launch', {profile_id: 'main'});
+  if (!result.ok) say(result.message, 'bad');
+  busy = false; refresh();
+};
+$('#close').onclick = async () => { const result = await post('/api/close-chatgpt'); say(result.message, result.ok ? 'good' : 'bad'); };
+$('#change-key').onclick = () => { changingKey = true; say('', 'info'); refresh(); };
+refresh();
+setInterval(refresh, 1500);
+</script>
+</body>
+</html>
+"##;
 
 const UI_HTML: &str = r#"<!doctype html>
 <html lang="en">

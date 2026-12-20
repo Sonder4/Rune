@@ -9,7 +9,7 @@ fn main() {
     let host = env::var("HOST").unwrap_or_default();
     if env::var_os("CARGO_CFG_WINDOWS").is_some() && host.contains("windows") {
         println!("cargo:rustc-link-arg-bin=rune=/MANIFEST:EMBED");
-        println!("cargo:rustc-link-arg-bin=rune=/MANIFESTUAC:level=requireAdministrator");
+        println!("cargo:rustc-link-arg-bin=rune=/MANIFESTUAC:level=asInvoker");
 
         let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
         let rc_path = out_dir.join("rune.rc");
