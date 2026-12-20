@@ -1,0 +1,1390 @@
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const APP_NAME: &str = "ChatGPT Account & Network Manager";
+const DEFAULT_UI_PORT: u16 = 8765;
+
+#[derive(Clone, Debug)]
+struct AppConfig {
+    version: u32,
+    ui_port: u16,
+    chatgpt_executable: Option<PathBuf>,
+    proxies: Vec<ProxyProfile>,
+    profiles: Vec<AccountProfile>,
+}
+
+#[derive(Clone, Debug)]
+struct ProxyProfile {
+    id: String,
+    name: String,
+    kind: ProxyKind,
+    endpoint: String,
+    ssh_target: Option<String>,
+    ssh_local_port: Option<u16>,
+    identity_file: Option<PathBuf>,
+    no_proxy: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ProxyKind {
+    Direct,
+    Http,
+    Socks5,
+    SshSocks5,
+}
+
+#[derive(Clone, Debug)]
+struct AccountProfile {
+    id: String,
+    name: String,
+    user_data_dir: PathBuf,
+    codex_home: PathBuf,
+    proxy_id: Option<String>,
+    enabled: bool,
+    created_at: String,
+}
+
+impl AppConfig {
+    fn empty() -> Self {
+        Self {
+            version: 1,
+            ui_port: DEFAULT_UI_PORT,
+            chatgpt_executable: None,
+            proxies: Vec::new(),
+            profiles: Vec::new(),
+        }
+    }
+}
+
+impl ProxyKind {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Http => "http",
+            Self::Socks5 => "socks5",
+            Self::SshSocks5 => "ssh-socks5",
+        }
+    }
+
+    fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "http" | "https" => Self::Http,
+            "socks5" | "socks" => Self::Socks5,
+            "ssh-socks5" | "ssh" => Self::SshSocks5,
+            _ => Self::Direct,
+        }
+    }
+}
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("error: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        None | Some("help") | Some("--help") | Some("-h") => {
+            print_usage();
+            Ok(())
+        }
+        Some("init") => init_command(),
+        Some("profile") => profile_command(&args[1..]),
+        Some("proxy") => proxy_command(&args[1..]),
+        Some("launch") => launch_command(&args[1..]),
+        Some("test-proxy") => test_proxy_command(&args[1..]),
+        Some("discover") => discover_command(),
+        Some("doctor") => doctor_command(),
+        Some("ui") => ui_command(&args[1..]),
+        Some(command) => Err(format!(
+            "unknown command '{command}'. Use 'help' to see commands."
+        )),
+    }
+}
+
+fn print_usage() {
+    println!(
+        r#"{APP_NAME}
+
+Commands:
+  init
+      Create the local configuration file.
+  profile list
+  profile add --id ID --name NAME [--proxy PROXY_ID] [--data-dir PATH] [--codex-home PATH]
+  profile remove --id ID
+  proxy list
+  proxy add --id ID --name NAME --kind direct|http|socks5|ssh-socks5
+             [--endpoint HOST:PORT] [--ssh-target USER@HOST]
+             [--local-port PORT] [--identity-file PATH]
+  proxy remove --id ID
+  launch PROFILE_ID [--proxy PROXY_ID] [--executable PATH] [--dry-run]
+  test-proxy PROXY_ID
+  discover
+  doctor
+  ui [--port PORT]
+
+The UI listens on 127.0.0.1 only. Each launched profile receives its own
+user-data-dir and CODEX_HOME. Proxy settings are scoped to the child process.
+No OAuth tokens are read, stored, or forwarded by this program.
+"#
+    );
+}
+
+fn init_command() -> Result<(), String> {
+    let path = config_path()?;
+    if !path.exists() {
+        save_config(&path, &AppConfig::empty())?;
+    }
+    println!("Initialized {APP_NAME}");
+    println!("Config: {}", path.display());
+    Ok(())
+}
+
+fn profile_command(args: &[String]) -> Result<(), String> {
+    let path = config_path()?;
+    let mut config = load_config()?;
+    match args.first().map(String::as_str) {
+        Some("list") => {
+            if config.profiles.is_empty() {
+                println!("No account profiles configured.");
+            }
+            for profile in config.profiles {
+                println!(
+                    "{}  {}  proxy={}  enabled={}\n    user-data={}\n    codex-home={}",
+                    profile.id,
+                    profile.name,
+                    profile.proxy_id.as_deref().unwrap_or("direct"),
+                    profile.enabled,
+                    profile.user_data_dir.display(),
+                    profile.codex_home.display()
+                );
+            }
+            Ok(())
+        }
+        Some("add") => {
+            let id = required_option(args, "--id")?;
+            validate_id(&id)?;
+            let name = required_option(args, "--name")?;
+            if config.profiles.iter().any(|profile| profile.id == id) {
+                return Err(format!("profile '{id}' already exists"));
+            }
+            let root = profile_root(&id)?;
+            let user_data_dir = optional_option(args, "--data-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| root.join("user-data"));
+            let codex_home = optional_option(args, "--codex-home")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| root.join("codex-home"));
+            let proxy_id = optional_option(args, "--proxy");
+            if let Some(proxy_id) = &proxy_id {
+                ensure_proxy_exists(&config, proxy_id)?;
+            }
+            fs::create_dir_all(&user_data_dir)
+                .map_err(|error| format!("create user data directory: {error}"))?;
+            fs::create_dir_all(&codex_home)
+                .map_err(|error| format!("create CODEX_HOME directory: {error}"))?;
+            config.profiles.push(AccountProfile {
+                id: id.clone(),
+                name,
+                user_data_dir,
+                codex_home,
+                proxy_id,
+                enabled: true,
+                created_at: now_string(),
+            });
+            save_config(&path, &config)?;
+            println!("Added profile '{id}'.");
+            Ok(())
+        }
+        Some("remove") => {
+            let id = required_option(args, "--id")?;
+            let old_len = config.profiles.len();
+            config.profiles.retain(|profile| profile.id != id);
+            if config.profiles.len() == old_len {
+                return Err(format!("profile '{id}' does not exist"));
+            }
+            save_config(&path, &config)?;
+            println!("Removed profile '{id}' from the manager. Profile data was kept on disk.");
+            Ok(())
+        }
+        _ => Err(String::from(
+            "use 'profile list', 'profile add', or 'profile remove'",
+        )),
+    }
+}
+
+fn proxy_command(args: &[String]) -> Result<(), String> {
+    let path = config_path()?;
+    let mut config = load_config()?;
+    match args.first().map(String::as_str) {
+        Some("list") => {
+            if config.proxies.is_empty() {
+                println!("No proxy profiles configured.");
+            }
+            for proxy in config.proxies {
+                let extra = proxy
+                    .ssh_target
+                    .as_deref()
+                    .map(|target| format!("  ssh={target}"))
+                    .unwrap_or_default();
+                println!(
+                    "{}  {}  kind={}  endpoint={}{}",
+                    proxy.id,
+                    proxy.name,
+                    proxy.kind.as_str(),
+                    if proxy.endpoint.is_empty() {
+                        "-"
+                    } else {
+                        &proxy.endpoint
+                    },
+                    extra
+                );
+            }
+            Ok(())
+        }
+        Some("add") => {
+            let id = required_option(args, "--id")?;
+            validate_id(&id)?;
+            let name = required_option(args, "--name")?;
+            if config.proxies.iter().any(|proxy| proxy.id == id) {
+                return Err(format!("proxy '{id}' already exists"));
+            }
+            let kind = ProxyKind::parse(&required_option(args, "--kind")?);
+            let endpoint = optional_option(args, "--endpoint").unwrap_or_default();
+            let ssh_target = optional_option(args, "--ssh-target");
+            let ssh_local_port = optional_option(args, "--local-port")
+                .map(|value| {
+                    value
+                        .parse::<u16>()
+                        .map_err(|_| "--local-port must be a number")
+                })
+                .transpose()?;
+            let identity_file = optional_option(args, "--identity-file").map(PathBuf::from);
+            if kind == ProxyKind::SshSocks5 && ssh_target.is_none() {
+                return Err(String::from("ssh-socks5 requires --ssh-target USER@HOST"));
+            }
+            config.proxies.push(ProxyProfile {
+                id: id.clone(),
+                name,
+                kind,
+                endpoint,
+                ssh_target,
+                ssh_local_port,
+                identity_file,
+                no_proxy: String::from("127.0.0.1,localhost"),
+            });
+            save_config(&path, &config)?;
+            println!("Added proxy '{id}'.");
+            Ok(())
+        }
+        Some("remove") => {
+            let id = required_option(args, "--id")?;
+            let old_len = config.proxies.len();
+            config.proxies.retain(|proxy| proxy.id != id);
+            if config.proxies.len() == old_len {
+                return Err(format!("proxy '{id}' does not exist"));
+            }
+            save_config(&path, &config)?;
+            println!("Removed proxy '{id}'. Profiles referring to it will fail until updated.");
+            Ok(())
+        }
+        _ => Err(String::from(
+            "use 'proxy list', 'proxy add', or 'proxy remove'",
+        )),
+    }
+}
+
+fn launch_command(args: &[String]) -> Result<(), String> {
+    let profile_id = args
+        .first()
+        .ok_or_else(|| String::from("launch requires a profile ID"))?;
+    let config = load_config()?;
+    let executable = optional_option(args, "--executable").map(PathBuf::from);
+    let proxy_override = optional_option(args, "--proxy");
+    let dry_run = args.iter().any(|arg| arg == "--dry-run");
+    launch_profile(
+        &config,
+        profile_id,
+        proxy_override.as_deref(),
+        executable,
+        dry_run,
+    )
+}
+
+fn test_proxy_command(args: &[String]) -> Result<(), String> {
+    let proxy_id = args
+        .first()
+        .ok_or_else(|| String::from("test-proxy requires a proxy ID"))?;
+    let config = load_config()?;
+    let proxy = find_proxy(&config, proxy_id)?;
+    println!("{}", test_proxy(proxy)?);
+    Ok(())
+}
+
+fn discover_command() -> Result<(), String> {
+    match discover_chatgpt() {
+        Some(path) => println!("ChatGPT executable candidate: {}", path.display()),
+        None => println!("No ChatGPT executable candidate found. Set --executable when launching."),
+    }
+    Ok(())
+}
+
+fn doctor_command() -> Result<(), String> {
+    let path = config_path()?;
+    let config = load_config()?;
+    println!("Config: {}", path.display());
+    println!("Profiles: {}", config.profiles.len());
+    println!("Proxy profiles: {}", config.proxies.len());
+    println!(
+        "ChatGPT executable: {}",
+        config
+            .chatgpt_executable
+            .as_ref()
+            .map(|path| format!("{}", path.display()))
+            .unwrap_or_else(|| String::from("auto-discover"))
+    );
+    for profile in &config.profiles {
+        println!(
+            "profile {}: user-data={} [{}], CODEX_HOME={} [{}]",
+            profile.id,
+            profile.user_data_dir.display(),
+            if profile.user_data_dir.is_dir() {
+                "ready"
+            } else {
+                "missing"
+            },
+            profile.codex_home.display(),
+            if profile.codex_home.is_dir() {
+                "ready"
+            } else {
+                "missing"
+            }
+        );
+    }
+    Ok(())
+}
+
+fn ui_command(args: &[String]) -> Result<(), String> {
+    let config = load_config()?;
+    let port = optional_option(args, "--port")
+        .map(|value| value.parse::<u16>().map_err(|_| "--port must be a number"))
+        .transpose()?
+        .unwrap_or(config.ui_port);
+    let state = Arc::new(ServerState {
+        config: Mutex::new(config),
+        config_path: config_path()?,
+    });
+    let address = format!("http://127.0.0.1:{port}/");
+    println!("{APP_NAME} UI: {address}");
+    open_browser(&address);
+    serve_ui(state, port)
+}
+
+fn launch_profile(
+    config: &AppConfig,
+    profile_id: &str,
+    proxy_override: Option<&str>,
+    executable_override: Option<PathBuf>,
+    dry_run: bool,
+) -> Result<(), String> {
+    let profile = config
+        .profiles
+        .iter()
+        .find(|profile| profile.id == profile_id)
+        .ok_or_else(|| format!("profile '{profile_id}' does not exist"))?;
+    if !profile.enabled {
+        return Err(format!("profile '{profile_id}' is disabled"));
+    }
+    fs::create_dir_all(&profile.user_data_dir)
+        .map_err(|error| format!("create user data directory: {error}"))?;
+    fs::create_dir_all(&profile.codex_home)
+        .map_err(|error| format!("create CODEX_HOME directory: {error}"))?;
+    let executable = executable_override
+        .or_else(|| config.chatgpt_executable.clone())
+        .or_else(discover_chatgpt)
+        .ok_or_else(|| {
+            String::from("ChatGPT executable not found. Use --executable PATH or set chatgpt_executable in the config.")
+        })?;
+
+    let proxy_id = proxy_override.or(profile.proxy_id.as_deref());
+    let proxy = proxy_id.map(|id| find_proxy(config, id)).transpose()?;
+    let mut tunnel = None;
+    let mut command = Command::new(&executable);
+    command
+        .arg(format!(
+            "--user-data-dir={}",
+            format!("{}", profile.user_data_dir.display())
+        ))
+        .env("CODEX_HOME", &profile.codex_home)
+        .env("CODEX_ELECTRON_USER_DATA_PATH", &profile.user_data_dir)
+        .stdin(Stdio::null());
+    if let Some(proxy) = proxy {
+        let runtime = prepare_proxy(proxy)?;
+        tunnel = runtime.tunnel;
+        if let Some(chromium_proxy) = runtime.chromium_proxy {
+            command.arg(format!("--proxy-server={chromium_proxy}"));
+        }
+        for (key, value) in runtime.environment {
+            command.env(key, value);
+        }
+    }
+
+    println!("Launching profile '{profile_id}'");
+    println!("Command: {}", command_line_preview(&command));
+    if dry_run {
+        drop(tunnel);
+        return Ok(());
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("launch ChatGPT: {error}"))?;
+    let status = child
+        .wait()
+        .map_err(|error| format!("wait for ChatGPT: {error}"))?;
+    if let Some(mut tunnel) = tunnel {
+        let _ = tunnel.kill();
+        let _ = tunnel.wait();
+    }
+    println!("ChatGPT exited with {status}.");
+    Ok(())
+}
+
+struct ProxyRuntime {
+    chromium_proxy: Option<String>,
+    environment: BTreeMap<String, String>,
+    tunnel: Option<Child>,
+}
+
+fn prepare_proxy(proxy: &ProxyProfile) -> Result<ProxyRuntime, String> {
+    match proxy.kind {
+        ProxyKind::Direct => Ok(ProxyRuntime {
+            chromium_proxy: None,
+            environment: BTreeMap::new(),
+            tunnel: None,
+        }),
+        ProxyKind::Http | ProxyKind::Socks5 => {
+            let endpoint = normalized_proxy_endpoint(proxy)?;
+            let mut environment = BTreeMap::new();
+            environment.insert(String::from("HTTP_PROXY"), endpoint.clone());
+            environment.insert(String::from("HTTPS_PROXY"), endpoint.clone());
+            environment.insert(String::from("ALL_PROXY"), endpoint.clone());
+            environment.insert(String::from("NO_PROXY"), proxy.no_proxy.clone());
+            Ok(ProxyRuntime {
+                chromium_proxy: Some(endpoint),
+                environment,
+                tunnel: None,
+            })
+        }
+        ProxyKind::SshSocks5 => {
+            let target = proxy
+                .ssh_target
+                .as_deref()
+                .ok_or_else(|| String::from("ssh-socks5 proxy has no ssh target"))?;
+            let port = proxy.ssh_local_port.unwrap_or(10808);
+            let mut ssh = Command::new("ssh");
+            ssh.arg("-N")
+                .arg("-D")
+                .arg(format!("127.0.0.1:{port}"))
+                .arg("-o")
+                .arg("ExitOnForwardFailure=yes")
+                .arg("-o")
+                .arg("ServerAliveInterval=30");
+            if let Some(identity_file) = &proxy.identity_file {
+                ssh.arg("-i").arg(identity_file);
+            }
+            ssh.arg(target).stdout(Stdio::null()).stderr(Stdio::null());
+            let mut tunnel = ssh
+                .spawn()
+                .map_err(|error| format!("start ssh tunnel: {error}"))?;
+            if !wait_for_tcp("127.0.0.1", port, Duration::from_secs(5)) {
+                let _ = tunnel.kill();
+                let _ = tunnel.wait();
+                return Err(format!(
+                    "SSH tunnel did not open 127.0.0.1:{port} within 5 seconds"
+                ));
+            }
+            let endpoint = format!("socks5://127.0.0.1:{port}");
+            let mut environment = BTreeMap::new();
+            environment.insert(String::from("HTTP_PROXY"), endpoint.clone());
+            environment.insert(String::from("HTTPS_PROXY"), endpoint.clone());
+            environment.insert(String::from("ALL_PROXY"), endpoint.clone());
+            environment.insert(String::from("NO_PROXY"), proxy.no_proxy.clone());
+            Ok(ProxyRuntime {
+                chromium_proxy: Some(endpoint),
+                environment,
+                tunnel: Some(tunnel),
+            })
+        }
+    }
+}
+
+fn normalized_proxy_endpoint(proxy: &ProxyProfile) -> Result<String, String> {
+    if proxy.endpoint.trim().is_empty() {
+        return Err(format!("proxy '{}' has no endpoint", proxy.id));
+    }
+    let endpoint = proxy.endpoint.trim();
+    if endpoint.contains("://") {
+        return Ok(String::from(endpoint));
+    }
+    let scheme = match proxy.kind {
+        ProxyKind::Http => "http",
+        ProxyKind::Socks5 => "socks5",
+        _ => {
+            return Err(String::from(
+                "this proxy mode does not use a fixed endpoint",
+            ))
+        }
+    };
+    Ok(format!("{scheme}://{endpoint}"))
+}
+
+fn test_proxy(proxy: &ProxyProfile) -> Result<String, String> {
+    if proxy.kind == ProxyKind::Direct {
+        return Ok(String::from(
+            "direct mode is selected, so there is no proxy endpoint to test",
+        ));
+    }
+    if proxy.kind == ProxyKind::SshSocks5 {
+        let runtime = prepare_proxy(proxy)?;
+        let local = proxy.ssh_local_port.unwrap_or(10808);
+        let mut tunnel = runtime.tunnel;
+        let result = if wait_for_tcp("127.0.0.1", local, Duration::from_secs(1)) {
+            format!("SSH SOCKS5 tunnel is reachable at 127.0.0.1:{local}")
+        } else {
+            format!("SSH SOCKS5 tunnel is not reachable at 127.0.0.1:{local}")
+        };
+        if let Some(ref mut tunnel) = tunnel {
+            let _ = tunnel.kill();
+            let _ = tunnel.wait();
+        }
+        return Ok(result);
+    }
+    let endpoint = normalized_proxy_endpoint(proxy)?;
+    let address = endpoint_host_port(&endpoint)?;
+    if wait_for_socket(&address, Duration::from_secs(5)) {
+        Ok(format!("TCP endpoint {address} is reachable"))
+    } else {
+        Ok(format!("TCP endpoint {address} is not reachable"))
+    }
+}
+
+fn endpoint_host_port(endpoint: &str) -> Result<String, String> {
+    let without_scheme = endpoint
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(endpoint);
+    let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
+    let authority = authority
+        .rsplit_once('@')
+        .map(|(_, value)| value)
+        .unwrap_or(authority);
+    if authority.starts_with('[') {
+        let end = authority
+            .find(']')
+            .ok_or_else(|| format!("invalid endpoint '{endpoint}'"))?;
+        let host = &authority[..=end];
+        let port = authority[end + 1..]
+            .strip_prefix(':')
+            .ok_or_else(|| format!("endpoint '{endpoint}' needs a port"))?;
+        return Ok(format!("{host}:{port}"));
+    }
+    let (host, port) = authority
+        .rsplit_once(':')
+        .ok_or_else(|| format!("endpoint '{endpoint}' needs HOST:PORT"))?;
+    if host.is_empty() || port.is_empty() {
+        return Err(format!("invalid endpoint '{endpoint}'"));
+    }
+    Ok(format!("{host}:{port}"))
+}
+
+fn wait_for_socket(address: &str, timeout: Duration) -> bool {
+    address
+        .to_socket_addrs()
+        .ok()
+        .and_then(|addresses| {
+            addresses
+                .filter_map(|address| TcpStream::connect_timeout(&address, timeout).ok())
+                .next()
+        })
+        .is_some()
+}
+
+fn wait_for_tcp(host: &str, port: u16, timeout: Duration) -> bool {
+    wait_for_socket(&format!("{host}:{port}"), timeout)
+}
+
+fn find_proxy<'a>(config: &'a AppConfig, id: &str) -> Result<&'a ProxyProfile, String> {
+    config
+        .proxies
+        .iter()
+        .find(|proxy| proxy.id == id)
+        .ok_or_else(|| format!("proxy '{id}' does not exist"))
+}
+
+fn ensure_proxy_exists(config: &AppConfig, id: &str) -> Result<(), String> {
+    find_proxy(config, id).map(|_| ())
+}
+
+fn profile_root(id: &str) -> Result<PathBuf, String> {
+    Ok(config_path()?
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("profiles")
+        .join(id))
+}
+
+fn config_path() -> Result<PathBuf, String> {
+    let base = if cfg!(windows) {
+        env::var_os("APPDATA")
+            .or_else(|| env::var_os("LOCALAPPDATA"))
+            .map(PathBuf::from)
+            .ok_or_else(|| String::from("APPDATA is not set"))?
+    } else if let Some(path) = env::var_os("XDG_CONFIG_HOME") {
+        PathBuf::from(path)
+    } else {
+        PathBuf::from(env::var_os("HOME").ok_or_else(|| String::from("HOME is not set"))?)
+            .join(".config")
+    };
+    Ok(base.join("ChatGPTManager").join("config.conf"))
+}
+
+fn load_config() -> Result<AppConfig, String> {
+    let path = config_path()?;
+    if !path.is_file() {
+        return Ok(AppConfig::empty());
+    }
+    let bytes = fs::read(&path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    let text = String::from_utf8_lossy(&bytes);
+    parse_config(&text)
+}
+
+fn save_config(path: &Path, config: &AppConfig) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("create {}: {error}", parent.display()))?;
+    }
+    let temporary = path.with_extension("conf.tmp");
+    fs::write(&temporary, serialize_config(config))
+        .map_err(|error| format!("write {}: {error}", temporary.display()))?;
+    fs::rename(&temporary, path).map_err(|error| format!("replace {}: {error}", path.display()))
+}
+
+fn serialize_config(config: &AppConfig) -> String {
+    let mut out = format!("version={}\nui_port={}\n", config.version, config.ui_port);
+    if let Some(executable) = &config.chatgpt_executable {
+        out.push_str(&format!(
+            "chatgpt_executable={}\n",
+            escape(&format!("{}", executable.display()))
+        ));
+    }
+    for proxy in &config.proxies {
+        out.push_str(&format!("\n[proxy {}]\n", proxy.id));
+        out.push_str(&format!("name={}\n", escape(&proxy.name)));
+        out.push_str(&format!("kind={}\n", proxy.kind.as_str()));
+        out.push_str(&format!("endpoint={}\n", escape(&proxy.endpoint)));
+        out.push_str(&format!(
+            "ssh_target={}\n",
+            escape(proxy.ssh_target.as_deref().unwrap_or_default())
+        ));
+        out.push_str(&format!(
+            "ssh_local_port={}\n",
+            proxy
+                .ssh_local_port
+                .map(|port| format!("{}", port))
+                .unwrap_or_default()
+        ));
+        out.push_str(&format!(
+            "identity_file={}\n",
+            escape(
+                &proxy
+                    .identity_file
+                    .as_deref()
+                    .map(|path| format!("{}", path.display()))
+                    .map(|value| value)
+                    .unwrap_or_default()
+            )
+        ));
+        out.push_str(&format!("no_proxy={}\n", escape(&proxy.no_proxy)));
+    }
+    for profile in &config.profiles {
+        out.push_str(&format!("\n[profile {}]\n", profile.id));
+        out.push_str(&format!("name={}\n", escape(&profile.name)));
+        out.push_str(&format!(
+            "user_data_dir={}\n",
+            escape(&format!("{}", profile.user_data_dir.display()))
+        ));
+        out.push_str(&format!(
+            "codex_home={}\n",
+            escape(&format!("{}", profile.codex_home.display()))
+        ));
+        out.push_str(&format!(
+            "proxy_id={}\n",
+            escape(profile.proxy_id.as_deref().unwrap_or_default())
+        ));
+        out.push_str(&format!("enabled={}\n", profile.enabled));
+        out.push_str(&format!("created_at={}\n", escape(&profile.created_at)));
+    }
+    out
+}
+
+fn parse_config(text: &str) -> Result<AppConfig, String> {
+    let mut config = AppConfig::empty();
+    let mut section: Option<(String, String)> = None;
+    let mut values = BTreeMap::new();
+    let flush = |config: &mut AppConfig,
+                 section: &mut Option<(String, String)>,
+                 values: &mut BTreeMap<String, String>|
+     -> Result<(), String> {
+        let current = section.take();
+        if let Some((kind, id)) = current {
+            if kind == "proxy" {
+                config.proxies.push(ProxyProfile {
+                    id,
+                    name: get_value(values, "name"),
+                    kind: ProxyKind::parse(&get_value(values, "kind")),
+                    endpoint: get_value(values, "endpoint"),
+                    ssh_target: optional_value(values, "ssh_target"),
+                    ssh_local_port: parse_optional_port(values, "ssh_local_port")?,
+                    identity_file: optional_value(values, "identity_file").map(PathBuf::from),
+                    no_proxy: optional_value(values, "no_proxy")
+                        .unwrap_or_else(|| String::from("127.0.0.1,localhost")),
+                });
+            } else if kind == "profile" {
+                config.profiles.push(AccountProfile {
+                    id,
+                    name: get_value(values, "name"),
+                    user_data_dir: PathBuf::from(get_value(values, "user_data_dir")),
+                    codex_home: PathBuf::from(get_value(values, "codex_home")),
+                    proxy_id: optional_value(values, "proxy_id"),
+                    enabled: optional_value(values, "enabled")
+                        .map(|value| value == "true")
+                        .unwrap_or(true),
+                    created_at: optional_value(values, "created_at").unwrap_or_else(now_string),
+                });
+            }
+        } else {
+            if let Some(value) = values.get("version") {
+                config.version = value
+                    .parse()
+                    .map_err(|_| String::from("version must be a number"))?;
+            }
+            if let Some(value) = values.get("ui_port") {
+                config.ui_port = value
+                    .parse()
+                    .map_err(|_| String::from("ui_port must be a number"))?;
+            }
+            config.chatgpt_executable =
+                optional_value(values, "chatgpt_executable").map(PathBuf::from);
+        }
+        values.clear();
+        Ok(())
+    };
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(header) = line
+            .strip_prefix('[')
+            .and_then(|line| line.strip_suffix(']'))
+        {
+            flush(&mut config, &mut section, &mut values)?;
+            let mut parts = header.splitn(2, ' ');
+            let kind = String::from(parts.next().unwrap_or_default());
+            let id = String::from(parts.next().unwrap_or_default().trim());
+            if (kind != "proxy" && kind != "profile") || id.is_empty() {
+                return Err(format!("invalid section '{header}'"));
+            }
+            section = Some((kind, id));
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            values.insert(String::from(key.trim()), unescape(value.trim()));
+        }
+    }
+    flush(&mut config, &mut section, &mut values)?;
+    Ok(config)
+}
+
+fn get_value(values: &BTreeMap<String, String>, key: &str) -> String {
+    values.get(key).cloned().unwrap_or_default()
+}
+
+fn optional_value(values: &BTreeMap<String, String>, key: &str) -> Option<String> {
+    values.get(key).filter(|value| !value.is_empty()).cloned()
+}
+
+fn parse_optional_port(
+    values: &BTreeMap<String, String>,
+    key: &str,
+) -> Result<Option<u16>, String> {
+    optional_value(values, key)
+        .map(|value| {
+            value
+                .parse::<u16>()
+                .map_err(|_| format!("{key} must be a number"))
+        })
+        .transpose()
+}
+
+fn escape(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+fn unescape(value: &str) -> String {
+    let mut result = String::new();
+    let mut escaped = false;
+    for character in value.chars() {
+        if escaped {
+            result.push(match character {
+                'n' => '\n',
+                'r' => '\r',
+                other => other,
+            });
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+        } else {
+            result.push(character);
+        }
+    }
+    if escaped {
+        result.push('\\');
+    }
+    result
+}
+
+fn required_option(args: &[String], name: &str) -> Result<String, String> {
+    optional_option(args, name).ok_or_else(|| format!("missing required option {name}"))
+}
+
+fn optional_option(args: &[String], name: &str) -> Option<String> {
+    args.windows(2)
+        .find(|window| window[0] == name)
+        .map(|window| window[1].clone())
+}
+
+fn validate_id(id: &str) -> Result<(), String> {
+    if id.is_empty()
+        || !id.chars().all(|character| {
+            character.is_ascii_alphanumeric() || character == '-' || character == '_'
+        })
+    {
+        return Err(String::from(
+            "IDs may contain only ASCII letters, numbers, '-' and '_'",
+        ));
+    }
+    Ok(())
+}
+
+fn now_string() -> String {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| format!("{}", duration.as_secs()))
+        .unwrap_or_else(|_| String::from("0"))
+}
+
+fn discover_chatgpt() -> Option<PathBuf> {
+    if cfg!(windows) {
+        let script = r#"$package = Get-AppxPackage -Name 'OpenAI.ChatGPT' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($package) { $candidate = Get-ChildItem -LiteralPath $package.InstallLocation -Filter 'ChatGPT.exe' -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1; if ($candidate) { $candidate.FullName } }"#;
+        let output = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                script,
+            ])
+            .output()
+            .ok()?;
+        let path = format!("{}", String::from_utf8_lossy(&output.stdout).trim());
+        if !path.is_empty() {
+            return Some(PathBuf::from(path));
+        }
+    }
+    None
+}
+
+fn command_line_preview(command: &Command) -> String {
+    let program = format!("{:?}", command.get_program());
+    let args = command
+        .get_args()
+        .map(|arg| format!("{:?}", arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if args.is_empty() {
+        program
+    } else {
+        format!("{program} {args}")
+    }
+}
+
+fn open_browser(url: &str) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("xdg-open").arg(url).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg(url).spawn();
+    }
+}
+
+struct ServerState {
+    config: Mutex<AppConfig>,
+    config_path: PathBuf,
+}
+
+fn serve_ui(state: Arc<ServerState>, port: u16) -> Result<(), String> {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
+        .map_err(|error| format!("bind UI on 127.0.0.1:{port}: {error}"))?;
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => {
+                let state = Arc::clone(&state);
+                thread::spawn(move || {
+                    if let Err(error) = handle_http(stream, state) {
+                        eprintln!("UI request error: {error}");
+                    }
+                });
+            }
+            Err(error) => eprintln!("UI accept error: {error}"),
+        }
+    }
+    Ok(())
+}
+
+fn handle_http(mut stream: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|error| format!("{}", error))?;
+    let mut buffer = vec![0_u8; 64 * 1024];
+    let length = stream
+        .read(&mut buffer)
+        .map_err(|error| format!("{}", error))?;
+    if length == 0 {
+        return Ok(());
+    }
+    let request = String::from_utf8_lossy(&buffer[..length]);
+    let (header_text, initial_body) = request.split_once("\r\n\r\n").unwrap_or((&request, ""));
+    let request_line = header_text.lines().next().unwrap_or_default();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default();
+    let raw_path = parts.next().unwrap_or("/");
+    let path = raw_path.split('?').next().unwrap_or(raw_path);
+    let content_length = header_text
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("Content-Length:")
+                .or_else(|| line.strip_prefix("content-length:"))
+        })
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_length > 1024 * 1024 {
+        return write_response(
+            &mut stream,
+            413,
+            "text/plain; charset=utf-8",
+            "request too large",
+        );
+    }
+    let body = if initial_body.len() < content_length {
+        let mut bytes = initial_body.as_bytes().to_vec();
+        let mut remaining = vec![0_u8; content_length - bytes.len()];
+        stream
+            .read_exact(&mut remaining)
+            .map_err(|error| format!("{}", error))?;
+        bytes.extend(remaining);
+        String::from_utf8_lossy(&bytes).into_owned()
+    } else {
+        String::from(&initial_body[..content_length.min(initial_body.len())])
+    };
+
+    match (method, path) {
+        ("GET", "/") => write_response(&mut stream, 200, "text/html; charset=utf-8", UI_HTML),
+        ("GET", "/api/state") => {
+            let config = state
+                .config
+                .lock()
+                .map_err(|_| String::from("config lock poisoned"))?;
+            let json = config_json(&config, &state.config_path);
+            write_response(&mut stream, 200, "application/json; charset=utf-8", &json)
+        }
+        ("POST", "/api/profile") => {
+            let fields = parse_form(&body);
+            api_result(&mut stream, add_profile_from_form(&state, &fields))
+        }
+        ("POST", "/api/proxy") => {
+            let fields = parse_form(&body);
+            api_result(&mut stream, add_proxy_from_form(&state, &fields))
+        }
+        ("POST", "/api/launch") => {
+            let fields = parse_form(&body);
+            let profile_id = fields.get("profile_id").cloned().unwrap_or_default();
+            let proxy_id = fields
+                .get("proxy_id")
+                .filter(|value| !value.is_empty())
+                .cloned();
+            let state_for_launch = Arc::clone(&state);
+            thread::spawn(move || {
+                let config = state_for_launch
+                    .config
+                    .lock()
+                    .ok()
+                    .map(|config| config.clone());
+                if let Some(config) = config {
+                    if let Err(error) =
+                        launch_profile(&config, &profile_id, proxy_id.as_deref(), None, false)
+                    {
+                        eprintln!("UI launch error: {error}");
+                    }
+                }
+            });
+            api_result(&mut stream, Ok(String::from("launch request accepted")))
+        }
+        ("POST", "/api/test-proxy") => {
+            let fields = parse_form(&body);
+            let result = state
+                .config
+                .lock()
+                .map_err(|_| String::from("config lock poisoned"))
+                .and_then(|config| {
+                    let id = fields
+                        .get("proxy_id")
+                        .ok_or_else(|| String::from("proxy_id is required"))?;
+                    let proxy = find_proxy(&config, id)?;
+                    test_proxy(proxy)
+                });
+            api_result(&mut stream, result)
+        }
+        _ => write_response(&mut stream, 404, "text/plain; charset=utf-8", "not found"),
+    }
+}
+
+fn add_profile_from_form(
+    state: &ServerState,
+    fields: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    let id = fields.get("id").cloned().unwrap_or_default();
+    let name = fields.get("name").cloned().unwrap_or_default();
+    validate_id(&id)?;
+    if name.trim().is_empty() {
+        return Err(String::from("profile name is required"));
+    }
+    let mut config = state
+        .config
+        .lock()
+        .map_err(|_| String::from("config lock poisoned"))?;
+    if config.profiles.iter().any(|profile| profile.id == id) {
+        return Err(format!("profile '{id}' already exists"));
+    }
+    let root = state
+        .config_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("profiles")
+        .join(&id);
+    let user_data_dir = root.join("user-data");
+    let codex_home = root.join("codex-home");
+    let proxy_id = fields
+        .get("proxy_id")
+        .filter(|value| !value.is_empty())
+        .cloned();
+    if let Some(proxy_id) = &proxy_id {
+        ensure_proxy_exists(&config, proxy_id)?;
+    }
+    fs::create_dir_all(&user_data_dir)
+        .map_err(|error| format!("create user data directory: {error}"))?;
+    fs::create_dir_all(&codex_home)
+        .map_err(|error| format!("create CODEX_HOME directory: {error}"))?;
+    config.profiles.push(AccountProfile {
+        id: id.clone(),
+        name,
+        user_data_dir,
+        codex_home,
+        proxy_id,
+        enabled: true,
+        created_at: now_string(),
+    });
+    save_config(&state.config_path, &config)?;
+    Ok(format!("profile '{id}' added"))
+}
+
+fn add_proxy_from_form(
+    state: &ServerState,
+    fields: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    let id = fields.get("id").cloned().unwrap_or_default();
+    let name = fields.get("name").cloned().unwrap_or_default();
+    validate_id(&id)?;
+    if name.trim().is_empty() {
+        return Err(String::from("proxy name is required"));
+    }
+    let kind = ProxyKind::parse(fields.get("kind").map(String::as_str).unwrap_or("direct"));
+    let endpoint = fields.get("endpoint").cloned().unwrap_or_default();
+    let ssh_target = fields
+        .get("ssh_target")
+        .filter(|value| !value.is_empty())
+        .cloned();
+    let ssh_local_port = fields
+        .get("local_port")
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            value
+                .parse::<u16>()
+                .map_err(|_| String::from("local port must be a number"))
+        })
+        .transpose()?;
+    if kind == ProxyKind::SshSocks5 && ssh_target.is_none() {
+        return Err(String::from("SSH SOCKS5 requires an SSH target"));
+    }
+    let mut config = state
+        .config
+        .lock()
+        .map_err(|_| String::from("config lock poisoned"))?;
+    if config.proxies.iter().any(|proxy| proxy.id == id) {
+        return Err(format!("proxy '{id}' already exists"));
+    }
+    config.proxies.push(ProxyProfile {
+        id: id.clone(),
+        name,
+        kind,
+        endpoint,
+        ssh_target,
+        ssh_local_port,
+        identity_file: None,
+        no_proxy: String::from("127.0.0.1,localhost"),
+    });
+    save_config(&state.config_path, &config)?;
+    Ok(format!("proxy '{id}' added"))
+}
+
+fn api_result(stream: &mut TcpStream, result: Result<String, String>) -> Result<(), String> {
+    match result {
+        Ok(message) => {
+            let body = format!(r#"{{"ok":true,"message":"{}"}}"#, json_escape(&message));
+            write_response(stream, 200, "application/json; charset=utf-8", &body)
+        }
+        Err(error) => {
+            let body = format!(r#"{{"ok":false,"message":"{}"}}"#, json_escape(&error));
+            write_response(stream, 400, "application/json; charset=utf-8", &body)
+        }
+    }
+}
+
+fn write_response(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &str,
+) -> Result<(), String> {
+    let status_text = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        _ => "Error",
+    };
+    let response = format!(
+        "HTTP/1.1 {status} {status_text}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.as_bytes().len()
+    );
+    stream
+        .write_all(response.as_bytes())
+        .map_err(|error| format!("{}", error))
+}
+
+fn parse_form(body: &str) -> BTreeMap<String, String> {
+    body.split('&')
+        .filter_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            Some((url_decode(key), url_decode(value)))
+        })
+        .collect()
+}
+
+fn url_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'+' {
+            output.push(b' ');
+            index += 1;
+        } else if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let high = (bytes[index + 1] as char).to_digit(16);
+            let low = (bytes[index + 2] as char).to_digit(16);
+            if let (Some(high), Some(low)) = (high, low) {
+                output.push((high * 16 + low) as u8);
+                index += 3;
+            } else {
+                output.push(bytes[index]);
+                index += 1;
+            }
+        } else {
+            output.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&output).into_owned()
+}
+
+fn config_json(config: &AppConfig, config_path: &Path) -> String {
+    let profiles = config
+        .profiles
+        .iter()
+        .map(|profile| {
+            format!(
+                r#"{{"id":"{}","name":"{}","proxy_id":"{}","user_data_dir":"{}","codex_home":"{}","enabled":{}}}"#,
+                json_escape(&profile.id),
+                json_escape(&profile.name),
+                json_escape(profile.proxy_id.as_deref().unwrap_or_default()),
+                json_escape(&format!("{}", profile.user_data_dir.display())),
+                json_escape(&format!("{}", profile.codex_home.display())),
+                profile.enabled
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let proxies = config
+        .proxies
+        .iter()
+        .map(|proxy| {
+            format!(
+                r#"{{"id":"{}","name":"{}","kind":"{}","endpoint":"{}","ssh_target":"{}"}}"#,
+                json_escape(&proxy.id),
+                json_escape(&proxy.name),
+                proxy.kind.as_str(),
+                json_escape(&proxy.endpoint),
+                json_escape(proxy.ssh_target.as_deref().unwrap_or_default())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let executable = config
+        .chatgpt_executable
+        .as_ref()
+        .map(|path| format!("{}", path.display()))
+        .unwrap_or_default();
+    format!(
+        r#"{{"config_path":"{}","ui_port":{},"chatgpt_executable":"{}","profiles":[{}],"proxies":[{}]}}"#,
+        json_escape(&format!("{}", config_path.display())),
+        config.ui_port,
+        json_escape(&executable),
+        profiles,
+        proxies
+    )
+}
+
+fn json_escape(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+const UI_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ChatGPT Manager</title>
+  <style>
+    :root { color-scheme: dark; font-family: Inter, ui-sans-serif, system-ui, sans-serif; background: #101318; color: #eef2f6; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: radial-gradient(circle at 20% 0%, #243248 0, #101318 42rem); min-height: 100vh; }
+    main { max-width: 1180px; margin: 0 auto; padding: 34px 20px 60px; }
+    header { display: flex; justify-content: space-between; gap: 20px; align-items: flex-end; margin-bottom: 30px; }
+    h1 { margin: 0; letter-spacing: -0.04em; font-size: clamp(2rem, 5vw, 4rem); line-height: .96; }
+    .eyebrow { color: #88a6ff; text-transform: uppercase; letter-spacing: .16em; font-size: .72rem; font-weight: 800; }
+    .subtle { color: #9da8b7; font-size: .92rem; }
+    .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+    .card { background: rgba(25, 30, 40, .88); border: 1px solid #2e394b; border-radius: 20px; padding: 20px; box-shadow: 0 16px 55px rgba(0,0,0,.2); }
+    .card h2 { margin: 0 0 14px; font-size: 1.1rem; }
+    .wide { grid-column: 1 / -1; }
+    .items { display: grid; gap: 10px; }
+    .item { border: 1px solid #303b4e; border-radius: 14px; padding: 14px; display: flex; gap: 12px; justify-content: space-between; align-items: center; }
+    .item strong { display: block; font-size: 1rem; }
+    .item code { color: #aab8cf; font-size: .78rem; word-break: break-all; }
+    form { display: grid; gap: 10px; }
+    label { color: #adb7c5; font-size: .78rem; font-weight: 700; }
+    input, select { width: 100%; background: #111720; border: 1px solid #39475c; border-radius: 10px; color: #f0f4fa; padding: 11px 12px; margin-top: 5px; }
+    button { border: 0; border-radius: 10px; padding: 10px 13px; font-weight: 800; cursor: pointer; color: #0c1118; background: #8eb0ff; }
+    button.secondary { background: #29374b; color: #dce7ff; }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    .status { min-height: 1.3em; margin: 14px 0 0; color: #9fdbb4; }
+    .meta { border-top: 1px solid #2e394b; margin-top: 22px; padding-top: 16px; }
+    @media (max-width: 720px) { header { display: block; } .grid { grid-template-columns: 1fr; } .wide { grid-column: auto; } }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <div><div class="eyebrow">Process-scoped networking</div><h1>ChatGPT<br>Manager</h1></div>
+    <div class="subtle">Isolated profiles · local-only control panel</div>
+  </header>
+  <section class="grid">
+    <div class="card wide"><h2>Account instances</h2><div id="profiles" class="items"></div></div>
+    <div class="card"><h2>Add account instance</h2>
+      <form id="profile-form">
+        <label>ID<input name="id" placeholder="work" required pattern="[A-Za-z0-9_-]+"></label>
+        <label>Display name<input name="name" placeholder="Work account" required></label>
+        <label>Proxy binding<select id="profile-proxy" name="proxy_id"><option value="">Direct connection</option></select></label>
+        <button type="submit">Create isolated profile</button>
+      </form>
+    </div>
+    <div class="card"><h2>Add proxy profile</h2>
+      <form id="proxy-form">
+        <label>ID<input name="id" placeholder="de-vps" required pattern="[A-Za-z0-9_-]+"></label>
+        <label>Display name<input name="name" placeholder="Germany VPS" required></label>
+        <label>Mode<select name="kind"><option value="socks5">SOCKS5</option><option value="http">HTTP</option><option value="ssh-socks5">SSH dynamic SOCKS5</option><option value="direct">Direct</option></select></label>
+        <label>Endpoint<input name="endpoint" placeholder="127.0.0.1:1080"></label>
+        <label>SSH target<input name="ssh_target" placeholder="user@server.example"></label>
+        <label>SSH local port<input name="local_port" placeholder="10808"></label>
+        <button type="submit">Save proxy profile</button>
+      </form>
+    </div>
+    <div class="card wide"><h2>Proxy profiles</h2><div id="proxies" class="items"></div></div>
+  </section>
+  <div id="status" class="status"></div>
+  <div id="meta" class="meta subtle"></div>
+</main>
+<script>
+const $ = selector => document.querySelector(selector);
+const esc = value => String(value).replace(/[&<>"']/g, character => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[character]));
+const post = async (url, form) => { const response = await fetch(url, {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body:new URLSearchParams(new FormData(form))}); return response.json(); };
+const notify = (message, good = true) => { $('#status').textContent = message; $('#status').style.color = good ? '#9fdbb4' : '#ff9c9c'; };
+async function refresh() {
+  const state = await (await fetch('/api/state')).json();
+  $('#profile-proxy').innerHTML = '<option value="">Direct connection</option>' + state.proxies.map(p => '<option value="' + esc(p.id) + '">' + esc(p.name) + ' · ' + esc(p.kind) + '</option>').join('');
+  $('#profiles').innerHTML = state.profiles.length ? state.profiles.map(p => '<div class="item"><div><strong>' + esc(p.name) + '</strong><code>' + esc(p.id) + ' · ' + esc(p.proxy_id || 'direct') + '<br>' + esc(p.user_data_dir) + '</code></div><div class="actions"><button data-launch="' + esc(p.id) + '">Launch</button></div></div>').join('') : '<div class="subtle">No profiles yet. Add one to create an isolated login environment.</div>';
+  $('#proxies').innerHTML = state.proxies.length ? state.proxies.map(p => '<div class="item"><div><strong>' + esc(p.name) + '</strong><code>' + esc(p.id) + ' · ' + esc(p.kind) + ' · ' + esc(p.endpoint || p.ssh_target || 'local') + '</code></div><div class="actions"><button class="secondary" data-test="' + esc(p.id) + '">Test</button></div></div>').join('') : '<div class="subtle">No proxy profiles yet. Direct mode is available per account.</div>';
+  $('#meta').textContent = 'Config ' + state.config_path + ' · UI bound to 127.0.0.1';
+  document.querySelectorAll('[data-launch]').forEach(button => button.onclick = async () => { const data = new URLSearchParams({profile_id:button.dataset.launch}); const r = await (await fetch('/api/launch', {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body:data})).json(); notify(r.message, r.ok); });
+  document.querySelectorAll('[data-test]').forEach(button => button.onclick = async () => { const data = new URLSearchParams({proxy_id:button.dataset.test}); const r = await (await fetch('/api/test-proxy', {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body:data})).json(); notify(r.message, r.ok); });
+}
+$('#profile-form').onsubmit = async event => { event.preventDefault(); const r = await post('/api/profile', event.target); notify(r.message, r.ok); if (r.ok) { event.target.reset(); await refresh(); } };
+$('#proxy-form').onsubmit = async event => { event.preventDefault(); const r = await post('/api/proxy', event.target); notify(r.message, r.ok); if (r.ok) { event.target.reset(); await refresh(); } };
+refresh().catch(error => notify(String(error), false));
+</script>
+</body>
+</html>"#;

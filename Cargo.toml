@@ -1,0 +1,12 @@
+[package]
+name = "chatgpt-account-network-manager"
+version = "0.1.0"
+edition = "2021"
+description = "Per-account ChatGPT desktop launcher with process-scoped proxy profiles"
+license = "MIT"
+repository = "https://github.com/Sonder4/chatgpt-account-network-manager"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
