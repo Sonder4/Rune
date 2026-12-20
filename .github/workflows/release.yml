@@ -26,3 +26,5 @@ jobs:
       - name: Publish GitHub release
         shell: pwsh
         run: gh release create $env:GITHUB_REF_NAME rune-windows-x64.zip --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
