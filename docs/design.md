@@ -2,7 +2,7 @@
 
 ## Scope
 
-ChatGPT Account & Network Manager is a Windows launcher and local control panel. It manages account instance directories and process-scoped routes for the installed official ChatGPT client.
+Rune is a Windows launcher and local control panel. It manages account instance directories and process-scoped routes for the installed official ChatGPT client.
 
 ## Runtime flow
 
@@ -19,7 +19,7 @@ ChatGPT Account & Network Manager is a Windows launcher and local control panel.
 - http and socks5 apply a Chromium --proxy-server argument and the standard proxy environment variables.
 - ssh-socks5 starts the local Windows OpenSSH client with ssh -N -D, waits for the local port, and routes the ChatGPT process through that local SOCKS5 listener.
 
-The connection test checks endpoint reachability. It does not inspect ChatGPT traffic or claim that every client request used the route.
+A domain-aware connection test can issue an HTTP CONNECT or SOCKS5 CONNECT handshake for the configured domain on port 443. It reports the proxy handshake result and keeps the TLS payload untouched.
 
 ## Data boundaries
 
@@ -37,3 +37,13 @@ The automatic discovery path uses PowerShell Get-AppxPackage -Name OpenAI.ChatGP
 - A signed MSIX or installer package.
 - A native tray process that owns the local control panel lifecycle.
 - An optional end-to-end route check implemented by an explicit user action.
+
+## Updates and elevation
+
+Rune stores its GitHub repository, update preference, and test domain in the local config. Windows builds check the latest GitHub Release during launch and the local UI startup. A newer rune-windows-x64.zip is downloaded through PowerShell and a short-lived updater replaces the executable after Rune exits. The release workflow publishes that asset for tags beginning with v.
+
+The Windows manifest requests requireAdministrator. Windows shows UAC before Rune starts, which allows the launcher and its child process environment to run under the same approved elevation context.
+
+## Icon
+
+The supplied dog illustration is stored as the source image at assets/rune-source.png and as a multi-size Windows icon at assets/rune.ico. The Windows build script embeds the icon through rc.exe.

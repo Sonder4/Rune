@@ -22,5 +22,5 @@ jobs:
       - name: Upload executable
         uses: actions/upload-artifact@v4
         with:
-          name: chatgpt-account-network-manager-windows-x64
-          path: target/x86_64-pc-windows-msvc/release/chatgpt-account-network-manager.exe
+          name: rune-windows-x64
+          path: target/x86_64-pc-windows-msvc/release/rune.exe

@@ -1,10 +1,10 @@
 [package]
-name = "chatgpt-account-network-manager"
+name = "rune"
 version = "0.1.0"
 edition = "2021"
 description = "Per-account ChatGPT desktop launcher with process-scoped proxy profiles"
 license = "MIT"
-repository = "https://github.com/Sonder4/chatgpt-account-network-manager"
+repository = "https://github.com/Sonder4/Rune"
 
 [profile.release]
 lto = true

@@ -1,4 +1,4 @@
-# ChatGPT Account & Network Manager
+# Rune
 
 A Windows-focused launcher for running multiple official ChatGPT desktop instances with isolated login profiles and process-scoped network routes.
 
@@ -9,8 +9,11 @@ A Windows-focused launcher for running multiple official ChatGPT desktop instanc
 - Applies --proxy-server and HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, and NO_PROXY only to the launched process tree.
 - Supports direct, HTTP, SOCKS5, and SSH dynamic SOCKS5 routes.
 - Finds a Microsoft Store installation candidate with PowerShell on Windows.
+- Checks GitHub Releases and can download and replace a newer Rune build automatically.
+- Requests administrator approval through the Windows UAC manifest.
+- Uses the supplied dog illustration as the Windows application icon.
 - Offers a local browser control panel bound to 127.0.0.1.
-- Performs TCP reachability checks for configured proxy endpoints.
+- Performs domain-aware HTTP CONNECT and SOCKS5 CONNECT checks through configured routes.
 
 The manager does not read OAuth tokens, store credentials, decrypt HTTPS traffic, replace OpenAI endpoints, or change the Windows system proxy.
 
@@ -31,22 +34,36 @@ For a Windows release build on Windows, run build-windows.ps1. GitHub Actions al
 ## Quick start
 
 ~~~text
-chatgpt-account-network-manager.exe init
-chatgpt-account-network-manager.exe proxy add --id de-vps --name "Germany VPS" --kind socks5 --endpoint 127.0.0.1:1080
-chatgpt-account-network-manager.exe profile add --id work --name "Work account" --proxy de-vps
-chatgpt-account-network-manager.exe launch work --executable "C:\Path\To\ChatGPT.exe"
+rune.exe init
+rune.exe proxy add --id de-vps --name "Germany VPS" --kind socks5 --endpoint 127.0.0.1:1080
+rune.exe profile add --id work --name "Work account" --proxy de-vps
+rune.exe launch work --executable "C:\Path\To\ChatGPT.exe"
 ~~~
 
 Run the ui command to open the local management panel.
 
 ~~~text
-chatgpt-account-network-manager.exe ui
+rune.exe ui
+~~~
+
+Set the domain used for route verification, then test the proxy handshake through that domain.
+
+~~~text
+rune.exe set-domain --domain your-domain.example
+rune.exe test-proxy de-vps --domain your-domain.example
 ~~~
 
 SSH dynamic forwarding starts and stops with the ChatGPT instance.
 
 ~~~text
-chatgpt-account-network-manager.exe proxy add --id vps-ssh --name "SSH VPS" --kind ssh-socks5 --ssh-target user@example.com --local-port 10808 --identity-file C:\Users\me\.ssh\id_ed25519
+rune.exe proxy add --id vps-ssh --name "SSH VPS" --kind ssh-socks5 --ssh-target user@example.com --local-port 10808 --identity-file C:\Users\me\.ssh\id_ed25519
+~~~
+
+Check for a newer GitHub Release or apply it on Windows.
+
+~~~text
+rune.exe check-update
+rune.exe update
 ~~~
 
 ## Configuration

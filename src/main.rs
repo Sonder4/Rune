@@ -9,13 +9,16 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const APP_NAME: &str = "ChatGPT Account & Network Manager";
+const APP_NAME: &str = "Rune";
 const DEFAULT_UI_PORT: u16 = 8765;
 
 #[derive(Clone, Debug)]
 struct AppConfig {
     version: u32,
     ui_port: u16,
+    github_repo: String,
+    auto_update: bool,
+    test_domain: Option<String>,
     chatgpt_executable: Option<PathBuf>,
     proxies: Vec<ProxyProfile>,
     profiles: Vec<AccountProfile>,
@@ -57,6 +60,9 @@ impl AppConfig {
         Self {
             version: 1,
             ui_port: DEFAULT_UI_PORT,
+            github_repo: String::from("Sonder4/Rune"),
+            auto_update: true,
+            test_domain: None,
             chatgpt_executable: None,
             proxies: Vec::new(),
             profiles: Vec::new(),
@@ -103,6 +109,9 @@ fn run() -> Result<(), String> {
         Some("proxy") => proxy_command(&args[1..]),
         Some("launch") => launch_command(&args[1..]),
         Some("test-proxy") => test_proxy_command(&args[1..]),
+        Some("set-domain") => set_domain_command(&args[1..]),
+        Some("check-update") => update_command(false),
+        Some("update") => update_command(true),
         Some("discover") => discover_command(),
         Some("doctor") => doctor_command(),
         Some("ui") => ui_command(&args[1..]),
@@ -128,7 +137,10 @@ Commands:
              [--local-port PORT] [--identity-file PATH]
   proxy remove --id ID
   launch PROFILE_ID [--proxy PROXY_ID] [--executable PATH] [--dry-run]
-  test-proxy PROXY_ID
+  test-proxy PROXY_ID [--domain DOMAIN]
+  set-domain --domain DOMAIN
+  check-update
+  update
   discover
   doctor
   ui [--port PORT]
@@ -309,6 +321,7 @@ fn launch_command(args: &[String]) -> Result<(), String> {
         .first()
         .ok_or_else(|| String::from("launch requires a profile ID"))?;
     let config = load_config()?;
+    maybe_auto_update(&config);
     let executable = optional_option(args, "--executable").map(PathBuf::from);
     let proxy_override = optional_option(args, "--proxy");
     let dry_run = args.iter().any(|arg| arg == "--dry-run");
@@ -327,8 +340,218 @@ fn test_proxy_command(args: &[String]) -> Result<(), String> {
         .ok_or_else(|| String::from("test-proxy requires a proxy ID"))?;
     let config = load_config()?;
     let proxy = find_proxy(&config, proxy_id)?;
-    println!("{}", test_proxy(proxy)?);
+    let domain = optional_option(args, "--domain").or_else(|| config.test_domain.clone());
+    println!("{}", test_proxy(proxy, domain.as_deref())?);
     Ok(())
+}
+
+fn set_domain_command(args: &[String]) -> Result<(), String> {
+    let domain = required_option(args, "--domain")?;
+    let domain = normalize_domain(&domain)?;
+    let path = config_path()?;
+    let mut config = load_config()?;
+    config.test_domain = Some(domain.clone());
+    save_config(&path, &config)?;
+    println!("Connection test domain set to {domain}");
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+struct ReleaseInfo {
+    tag: String,
+    asset_url: String,
+}
+
+fn update_command(apply: bool) -> Result<(), String> {
+    let config = load_config()?;
+    let release = latest_release(&config.github_repo)?;
+    if version_key(&release.tag) <= version_key(env!("CARGO_PKG_VERSION")) {
+        println!("Rune is up to date at v{}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    println!("Latest Rune release is {}", release.tag);
+    if !apply {
+        return Ok(());
+    }
+    if !cfg!(windows) {
+        return Err(String::from("self-update is available in Windows builds"));
+    }
+    let source = download_update_asset(&release.asset_url)?;
+    schedule_self_update(&source, &[])?;
+    println!("Update downloaded. Rune will restart after this process exits.");
+    std::process::exit(0);
+}
+
+fn maybe_auto_update(config: &AppConfig) {
+    if !cfg!(windows) || !config.auto_update {
+        return;
+    }
+    match latest_release(&config.github_repo) {
+        Ok(release) if version_key(&release.tag) > version_key(env!("CARGO_PKG_VERSION")) => {
+            eprintln!("Rune update {} is available, downloading...", release.tag);
+            match download_update_asset(&release.asset_url).and_then(|source| {
+                schedule_self_update(&source, &env::args().skip(1).collect::<Vec<_>>())
+            }) {
+                Ok(()) => std::process::exit(0),
+                Err(error) => eprintln!("automatic update skipped: {error}"),
+            }
+        }
+        Ok(_) => {}
+        Err(error) => eprintln!("GitHub update check skipped: {error}"),
+    }
+}
+
+fn spawn_update_check(state: &Arc<ServerState>) {
+    let state = Arc::clone(state);
+    thread::spawn(move || {
+        let config = state.config.lock().ok().map(|config| config.clone());
+        let status = match config {
+            Some(config) => match latest_release(&config.github_repo) {
+                Ok(release)
+                    if version_key(&release.tag) > version_key(env!("CARGO_PKG_VERSION")) =>
+                {
+                    format!("Update available: {}. Run rune update.", release.tag)
+                }
+                Ok(_) => format!("Rune is up to date at v{}.", env!("CARGO_PKG_VERSION")),
+                Err(error) => format!("Update check unavailable: {error}"),
+            },
+            None => String::from("Update check unavailable: config lock poisoned"),
+        };
+        if let Ok(mut update_status) = state.update_status.lock() {
+            *update_status = status;
+        }
+    });
+}
+
+fn latest_release(repo: &str) -> Result<ReleaseInfo, String> {
+    if !cfg!(windows) {
+        return Err(String::from("GitHub release checks run in Windows builds"));
+    }
+    if !valid_repository_name(repo) {
+        return Err(format!("invalid GitHub repository '{repo}'"));
+    }
+    let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let script = String::from(
+        "$ErrorActionPreference='Stop'; $release=Invoke-RestMethod -Headers @{'User-Agent'='Rune'} -Uri '",
+    ) + &api_url
+        + "'; $asset=$release.assets | Where-Object { $_.name -eq 'rune-windows-x64.zip' } | Select-Object -First 1; if ($asset) { [Console]::WriteLine($release.tag_name + '|' + $asset.browser_download_url) } else { [Console]::WriteLine($release.tag_name + '|') }";
+    let output = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script,
+        ])
+        .output()
+        .map_err(|error| format!("start PowerShell update check: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "GitHub release query failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let line = format!("{}", String::from_utf8_lossy(&output.stdout).trim());
+    let (tag, asset_url) = line
+        .split_once('|')
+        .ok_or_else(|| String::from("GitHub release response was incomplete"))?;
+    if asset_url.is_empty() {
+        return Err(String::from(
+            "latest GitHub release has no rune-windows-x64.zip asset",
+        ));
+    }
+    if !asset_url.starts_with("https://") {
+        return Err(String::from("GitHub release asset URL must use HTTPS"));
+    }
+    Ok(ReleaseInfo {
+        tag: String::from(tag),
+        asset_url: String::from(asset_url),
+    })
+}
+
+fn download_update_asset(asset_url: &str) -> Result<PathBuf, String> {
+    if !asset_url.starts_with("https://") {
+        return Err(String::from("update asset URL must use HTTPS"));
+    }
+    let script = String::from(
+        "$ErrorActionPreference='Stop'; $zip=Join-Path $env:TEMP 'Rune-latest.zip'; $dir=Join-Path $env:TEMP ('Rune-update-' + [guid]::NewGuid()); Invoke-WebRequest -UseBasicParsing -Uri '",
+    ) + asset_url
+        + "' -OutFile $zip; Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force; $source=Get-ChildItem -LiteralPath $dir -Filter 'rune.exe' -File -Recurse | Select-Object -First 1; if (-not $source) { throw 'rune.exe was not found in the release archive' }; [Console]::WriteLine($source.FullName)";
+    let output = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script,
+        ])
+        .output()
+        .map_err(|error| format!("start PowerShell update download: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "GitHub update download failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let path = format!("{}", String::from_utf8_lossy(&output.stdout).trim());
+    if path.is_empty() {
+        return Err(String::from(
+            "GitHub update download returned no executable path",
+        ));
+    }
+    Ok(PathBuf::from(path))
+}
+
+fn schedule_self_update(source: &Path, arguments: &[String]) -> Result<(), String> {
+    let target = env::current_exe().map_err(|error| format!("locate Rune executable: {error}"))?;
+    let script_path = env::temp_dir().join(format!("rune-update-{}.ps1", std::process::id()));
+    let script = r#"param([string]$Source,[string]$Target,[string[]]$Arguments)
+Start-Sleep -Seconds 2
+Copy-Item -LiteralPath $Source -Destination $Target -Force
+Remove-Item -LiteralPath $Source -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+Start-Process -FilePath $Target -ArgumentList $Arguments
+"#;
+    fs::write(&script_path, script).map_err(|error| format!("write update helper: {error}"))?;
+    Command::new("powershell")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&script_path)
+        .arg(source)
+        .arg(&target)
+        .args(arguments)
+        .spawn()
+        .map_err(|error| format!("schedule Rune restart: {error}"))?;
+    Ok(())
+}
+
+fn version_key(value: &str) -> (u64, u64, u64) {
+    let value = value.trim().trim_start_matches('v');
+    let mut parts = value.split('.').map(|part| {
+        part.chars()
+            .take_while(|character| character.is_ascii_digit())
+            .collect::<String>()
+            .parse::<u64>()
+            .unwrap_or(0)
+    });
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+fn valid_repository_name(repo: &str) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    !owner.is_empty()
+        && !name.is_empty()
+        && owner
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || ".-_".contains(character))
+        && name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || ".-_".contains(character))
 }
 
 fn discover_command() -> Result<(), String> {
@@ -345,6 +568,14 @@ fn doctor_command() -> Result<(), String> {
     println!("Config: {}", path.display());
     println!("Profiles: {}", config.profiles.len());
     println!("Proxy profiles: {}", config.proxies.len());
+    println!(
+        "GitHub updates: {} (auto={})",
+        config.github_repo, config.auto_update
+    );
+    println!(
+        "Test domain: {}",
+        config.test_domain.as_deref().unwrap_or("not configured")
+    );
     println!(
         "ChatGPT executable: {}",
         config
@@ -380,10 +611,13 @@ fn ui_command(args: &[String]) -> Result<(), String> {
         .map(|value| value.parse::<u16>().map_err(|_| "--port must be a number"))
         .transpose()?
         .unwrap_or(config.ui_port);
+    maybe_auto_update(&config);
     let state = Arc::new(ServerState {
         config: Mutex::new(config),
         config_path: config_path()?,
+        update_status: Mutex::new(String::from("Checking GitHub releases...")),
     });
+    spawn_update_check(&state);
     let address = format!("http://127.0.0.1:{port}/");
     println!("{APP_NAME} UI: {address}");
     open_browser(&address);
@@ -548,7 +782,10 @@ fn normalized_proxy_endpoint(proxy: &ProxyProfile) -> Result<String, String> {
     Ok(format!("{scheme}://{endpoint}"))
 }
 
-fn test_proxy(proxy: &ProxyProfile) -> Result<String, String> {
+fn test_proxy(proxy: &ProxyProfile, domain: Option<&str>) -> Result<String, String> {
+    if let Some(domain) = domain {
+        return test_route(proxy, domain);
+    }
     if proxy.kind == ProxyKind::Direct {
         return Ok(String::from(
             "direct mode is selected, so there is no proxy endpoint to test",
@@ -576,6 +813,155 @@ fn test_proxy(proxy: &ProxyProfile) -> Result<String, String> {
     } else {
         Ok(format!("TCP endpoint {address} is not reachable"))
     }
+}
+
+fn test_route(proxy: &ProxyProfile, domain: &str) -> Result<String, String> {
+    let domain = normalize_domain(domain)?;
+    match proxy.kind {
+        ProxyKind::Direct => {
+            let address = format!("{domain}:443");
+            open_socket(&address, Duration::from_secs(8))?;
+            Ok(format!("direct TCP connection to {domain}:443 succeeded"))
+        }
+        ProxyKind::Http => {
+            let endpoint = normalized_proxy_endpoint(proxy)?;
+            let address = endpoint_host_port(&endpoint)?;
+            let mut stream = open_socket(&address, Duration::from_secs(8))?;
+            http_proxy_connect(&mut stream, &domain)?;
+            Ok(format!("HTTP proxy connected to {domain}:443"))
+        }
+        ProxyKind::Socks5 => {
+            let endpoint = normalized_proxy_endpoint(proxy)?;
+            let address = endpoint_host_port(&endpoint)?;
+            let stream = open_socket(&address, Duration::from_secs(8))?;
+            socks5_connect(stream, &domain)?;
+            Ok(format!("SOCKS5 proxy connected to {domain}:443"))
+        }
+        ProxyKind::SshSocks5 => {
+            let runtime = prepare_proxy(proxy)?;
+            let local = proxy.ssh_local_port.unwrap_or(10808);
+            let address = format!("127.0.0.1:{local}");
+            let result = open_socket(&address, Duration::from_secs(8))
+                .and_then(|stream| socks5_connect(stream, &domain));
+            if let Some(mut tunnel) = runtime.tunnel {
+                let _ = tunnel.kill();
+                let _ = tunnel.wait();
+            }
+            result.map(|_| format!("SSH SOCKS5 tunnel connected to {domain}:443"))
+        }
+    }
+}
+
+fn normalize_domain(value: &str) -> Result<String, String> {
+    let without_scheme = value
+        .trim()
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(value.trim());
+    let authority = without_scheme.split('/').next().unwrap_or_default();
+    let authority = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    let host = if authority.starts_with('[') {
+        authority
+            .strip_prefix('[')
+            .and_then(|value| value.split(']').next())
+            .unwrap_or_default()
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if port.chars().all(|character| character.is_ascii_digit()) {
+            host
+        } else {
+            authority
+        }
+    } else {
+        authority
+    };
+    if host.is_empty()
+        || host.chars().any(|character| character.is_whitespace())
+        || host.contains(':')
+    {
+        return Err(format!("invalid test domain '{value}'"));
+    }
+    Ok(String::from(host))
+}
+
+fn http_proxy_connect(stream: &mut TcpStream, domain: &str) -> Result<(), String> {
+    let request = format!(
+        "CONNECT {domain}:443 HTTP/1.1\r\nHost: {domain}:443\r\nProxy-Connection: Keep-Alive\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| format!("write HTTP CONNECT: {error}"))?;
+    let mut response = [0_u8; 4096];
+    let length = stream
+        .read(&mut response)
+        .map_err(|error| format!("read HTTP CONNECT response: {error}"))?;
+    let response = String::from_utf8_lossy(&response[..length]);
+    let status_line = response.lines().next().unwrap_or_default();
+    if status_line.contains(" 200 ") {
+        Ok(())
+    } else {
+        Err(format!("HTTP proxy rejected CONNECT with '{status_line}'"))
+    }
+}
+
+fn socks5_connect(mut stream: TcpStream, domain: &str) -> Result<(), String> {
+    stream
+        .write_all(&[5, 1, 0])
+        .map_err(|error| format!("write SOCKS5 greeting: {error}"))?;
+    let mut greeting = [0_u8; 2];
+    stream
+        .read_exact(&mut greeting)
+        .map_err(|error| format!("read SOCKS5 greeting: {error}"))?;
+    if greeting != [5, 0] {
+        return Err(format!(
+            "SOCKS5 proxy selected unsupported method {}",
+            greeting[1]
+        ));
+    }
+    let domain_bytes = domain.as_bytes();
+    if domain_bytes.len() > 255 {
+        return Err(String::from("test domain is longer than 255 bytes"));
+    }
+    let mut request = Vec::with_capacity(domain_bytes.len() + 7);
+    request.extend([5, 1, 0, 3, domain_bytes.len() as u8]);
+    request.extend(domain_bytes);
+    request.extend([1, 187]);
+    stream
+        .write_all(&request)
+        .map_err(|error| format!("write SOCKS5 CONNECT: {error}"))?;
+    let mut header = [0_u8; 4];
+    stream
+        .read_exact(&mut header)
+        .map_err(|error| format!("read SOCKS5 CONNECT response: {error}"))?;
+    if header[1] != 0 {
+        return Err(format!(
+            "SOCKS5 proxy rejected CONNECT with reply {}",
+            header[1]
+        ));
+    }
+    let address_length = match header[3] {
+        1 => 4,
+        3 => {
+            let mut length = [0_u8; 1];
+            stream
+                .read_exact(&mut length)
+                .map_err(|error| format!("read SOCKS5 domain response: {error}"))?;
+            length[0] as usize
+        }
+        4 => 16,
+        other => {
+            return Err(format!(
+                "SOCKS5 proxy returned unknown address type {other}"
+            ))
+        }
+    };
+    let mut address = vec![0_u8; address_length + 2];
+    stream
+        .read_exact(&mut address)
+        .map_err(|error| format!("read SOCKS5 address response: {error}"))?;
+    Ok(())
 }
 
 fn endpoint_host_port(endpoint: &str) -> Result<String, String> {
@@ -607,16 +993,22 @@ fn endpoint_host_port(endpoint: &str) -> Result<String, String> {
     Ok(format!("{host}:{port}"))
 }
 
-fn wait_for_socket(address: &str, timeout: Duration) -> bool {
-    address
+fn open_socket(address: &str, timeout: Duration) -> Result<TcpStream, String> {
+    let addresses = address
         .to_socket_addrs()
-        .ok()
-        .and_then(|addresses| {
-            addresses
-                .filter_map(|address| TcpStream::connect_timeout(&address, timeout).ok())
-                .next()
-        })
-        .is_some()
+        .map_err(|error| format!("resolve {address}: {error}"))?;
+    for address in addresses {
+        if let Ok(stream) = TcpStream::connect_timeout(&address, timeout) {
+            let _ = stream.set_read_timeout(Some(timeout));
+            let _ = stream.set_write_timeout(Some(timeout));
+            return Ok(stream);
+        }
+    }
+    Err(format!("could not connect to {address}"))
+}
+
+fn wait_for_socket(address: &str, timeout: Duration) -> bool {
+    open_socket(address, timeout).is_ok()
 }
 
 fn wait_for_tcp(host: &str, port: u16, timeout: Duration) -> bool {
@@ -680,7 +1072,14 @@ fn save_config(path: &Path, config: &AppConfig) -> Result<(), String> {
 }
 
 fn serialize_config(config: &AppConfig) -> String {
-    let mut out = format!("version={}\nui_port={}\n", config.version, config.ui_port);
+    let mut out = format!(
+        "version={}\nui_port={}\ngithub_repo={}\nauto_update={}\ntest_domain={}\n",
+        config.version,
+        config.ui_port,
+        escape(&config.github_repo),
+        config.auto_update,
+        escape(config.test_domain.as_deref().unwrap_or_default())
+    );
     if let Some(executable) = &config.chatgpt_executable {
         out.push_str(&format!(
             "chatgpt_executable={}\n",
@@ -841,8 +1240,8 @@ fn parse_optional_port(
 fn escape(value: &str) -> String {
     value
         .replace('\\', "\\\\")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
+        .replace('\n', "\n")
+        .replace('\r', "\r")
 }
 
 fn unescape(value: &str) -> String {
@@ -951,6 +1350,7 @@ fn open_browser(url: &str) {
 struct ServerState {
     config: Mutex<AppConfig>,
     config_path: PathBuf,
+    update_status: Mutex<String>,
 }
 
 fn serve_ui(state: Arc<ServerState>, port: u16) -> Result<(), String> {
@@ -1013,7 +1413,7 @@ fn handle_http(mut stream: TcpStream, state: Arc<ServerState>) -> Result<(), Str
             .read_exact(&mut remaining)
             .map_err(|error| format!("{}", error))?;
         bytes.extend(remaining);
-        String::from_utf8_lossy(&bytes).into_owned()
+        format!("{}", String::from_utf8_lossy(&bytes))
     } else {
         String::from(&initial_body[..content_length.min(initial_body.len())])
     };
@@ -1025,7 +1425,11 @@ fn handle_http(mut stream: TcpStream, state: Arc<ServerState>) -> Result<(), Str
                 .config
                 .lock()
                 .map_err(|_| String::from("config lock poisoned"))?;
-            let json = config_json(&config, &state.config_path);
+            let update_status = state
+                .update_status
+                .lock()
+                .map_err(|_| String::from("update status lock poisoned"))?;
+            let json = config_json(&config, &state.config_path, &update_status);
             write_response(&mut stream, 200, "application/json; charset=utf-8", &json)
         }
         ("POST", "/api/profile") => {
@@ -1060,6 +1464,14 @@ fn handle_http(mut stream: TcpStream, state: Arc<ServerState>) -> Result<(), Str
             });
             api_result(&mut stream, Ok(String::from("launch request accepted")))
         }
+        ("POST", "/api/domain") => {
+            let fields = parse_form(&body);
+            api_result(&mut stream, set_domain_from_form(&state, &fields))
+        }
+        ("POST", "/api/update") => {
+            let result = update_status_message(&state);
+            api_result(&mut stream, result)
+        }
         ("POST", "/api/test-proxy") => {
             let fields = parse_form(&body);
             let result = state
@@ -1071,12 +1483,39 @@ fn handle_http(mut stream: TcpStream, state: Arc<ServerState>) -> Result<(), Str
                         .get("proxy_id")
                         .ok_or_else(|| String::from("proxy_id is required"))?;
                     let proxy = find_proxy(&config, id)?;
-                    test_proxy(proxy)
+                    let domain = fields
+                        .get("domain")
+                        .filter(|value| !value.is_empty())
+                        .cloned()
+                        .or_else(|| config.test_domain.clone());
+                    test_proxy(proxy, domain.as_deref())
                 });
             api_result(&mut stream, result)
         }
         _ => write_response(&mut stream, 404, "text/plain; charset=utf-8", "not found"),
     }
+}
+
+fn update_status_message(state: &ServerState) -> Result<String, String> {
+    let config = state
+        .config
+        .lock()
+        .map_err(|_| String::from("config lock poisoned"))?
+        .clone();
+    let message = match latest_release(&config.github_repo) {
+        Ok(release) if version_key(&release.tag) > version_key(env!("CARGO_PKG_VERSION")) => {
+            format!(
+                "Update available: {}. Run rune update to apply it.",
+                release.tag
+            )
+        }
+        Ok(_) => format!("Rune is up to date at v{}.", env!("CARGO_PKG_VERSION")),
+        Err(error) => format!("Update check unavailable: {error}"),
+    };
+    if let Ok(mut status) = state.update_status.lock() {
+        *status = message.clone();
+    }
+    Ok(message)
 }
 
 fn add_profile_from_form(
@@ -1126,6 +1565,21 @@ fn add_profile_from_form(
     });
     save_config(&state.config_path, &config)?;
     Ok(format!("profile '{id}' added"))
+}
+
+fn set_domain_from_form(
+    state: &ServerState,
+    fields: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    let value = fields.get("domain").cloned().unwrap_or_default();
+    let domain = normalize_domain(&value)?;
+    let mut config = state
+        .config
+        .lock()
+        .map_err(|_| String::from("config lock poisoned"))?;
+    config.test_domain = Some(domain.clone());
+    save_config(&state.config_path, &config)?;
+    Ok(format!("test domain set to {domain}"))
 }
 
 fn add_proxy_from_form(
@@ -1244,10 +1698,10 @@ fn url_decode(value: &str) -> String {
             index += 1;
         }
     }
-    String::from_utf8_lossy(&output).into_owned()
+    format!("{}", String::from_utf8_lossy(&output))
 }
 
-fn config_json(config: &AppConfig, config_path: &Path) -> String {
+fn config_json(config: &AppConfig, config_path: &Path, update_status: &str) -> String {
     let profiles = config
         .profiles
         .iter()
@@ -1285,9 +1739,13 @@ fn config_json(config: &AppConfig, config_path: &Path) -> String {
         .map(|path| format!("{}", path.display()))
         .unwrap_or_default();
     format!(
-        r#"{{"config_path":"{}","ui_port":{},"chatgpt_executable":"{}","profiles":[{}],"proxies":[{}]}}"#,
+        r#"{{"config_path":"{}","ui_port":{},"github_repo":"{}","auto_update":{},"test_domain":"{}","update_status":"{}","chatgpt_executable":"{}","profiles":[{}],"proxies":[{}]}}"#,
         json_escape(&format!("{}", config_path.display())),
         config.ui_port,
+        json_escape(&config.github_repo),
+        config.auto_update,
+        json_escape(config.test_domain.as_deref().unwrap_or_default()),
+        json_escape(update_status),
         json_escape(&executable),
         profiles,
         proxies
@@ -1298,8 +1756,8 @@ fn json_escape(value: &str) -> String {
     value
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
+        .replace('\n', "\n")
+        .replace('\r', "\r")
 }
 
 const UI_HTML: &str = r#"<!doctype html>
@@ -1307,7 +1765,7 @@ const UI_HTML: &str = r#"<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ChatGPT Manager</title>
+  <title>Rune</title>
   <style>
     :root { color-scheme: dark; font-family: Inter, ui-sans-serif, system-ui, sans-serif; background: #101318; color: #eef2f6; }
     * { box-sizing: border-box; }
@@ -1339,10 +1797,16 @@ const UI_HTML: &str = r#"<!doctype html>
 <body>
 <main>
   <header>
-    <div><div class="eyebrow">Process-scoped networking</div><h1>ChatGPT<br>Manager</h1></div>
+    <div><div class="eyebrow">Process-scoped networking</div><h1>Rune</h1></div>
     <div class="subtle">Isolated profiles · local-only control panel</div>
   </header>
   <section class="grid">
+    <div class="card wide"><h2>Connection test</h2>
+      <form id="domain-form">
+        <label>Domain<input id="test-domain" name="domain" placeholder="your-domain.example" required></label>
+        <div class="actions"><button type="submit">Save test domain</button><button class="secondary" type="button" id="update-check">Check GitHub update</button></div>
+      </form>
+    </div>
     <div class="card wide"><h2>Account instances</h2><div id="profiles" class="items"></div></div>
     <div class="card"><h2>Add account instance</h2>
       <form id="profile-form">
@@ -1378,10 +1842,13 @@ async function refresh() {
   $('#profile-proxy').innerHTML = '<option value="">Direct connection</option>' + state.proxies.map(p => '<option value="' + esc(p.id) + '">' + esc(p.name) + ' · ' + esc(p.kind) + '</option>').join('');
   $('#profiles').innerHTML = state.profiles.length ? state.profiles.map(p => '<div class="item"><div><strong>' + esc(p.name) + '</strong><code>' + esc(p.id) + ' · ' + esc(p.proxy_id || 'direct') + '<br>' + esc(p.user_data_dir) + '</code></div><div class="actions"><button data-launch="' + esc(p.id) + '">Launch</button></div></div>').join('') : '<div class="subtle">No profiles yet. Add one to create an isolated login environment.</div>';
   $('#proxies').innerHTML = state.proxies.length ? state.proxies.map(p => '<div class="item"><div><strong>' + esc(p.name) + '</strong><code>' + esc(p.id) + ' · ' + esc(p.kind) + ' · ' + esc(p.endpoint || p.ssh_target || 'local') + '</code></div><div class="actions"><button class="secondary" data-test="' + esc(p.id) + '">Test</button></div></div>').join('') : '<div class="subtle">No proxy profiles yet. Direct mode is available per account.</div>';
-  $('#meta').textContent = 'Config ' + state.config_path + ' · UI bound to 127.0.0.1';
+  $('#test-domain').value = state.test_domain || '';
+  $('#meta').textContent = 'Config ' + state.config_path + ' · ' + state.update_status + ' · UI bound to 127.0.0.1';
   document.querySelectorAll('[data-launch]').forEach(button => button.onclick = async () => { const data = new URLSearchParams({profile_id:button.dataset.launch}); const r = await (await fetch('/api/launch', {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body:data})).json(); notify(r.message, r.ok); });
-  document.querySelectorAll('[data-test]').forEach(button => button.onclick = async () => { const data = new URLSearchParams({proxy_id:button.dataset.test}); const r = await (await fetch('/api/test-proxy', {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body:data})).json(); notify(r.message, r.ok); });
+  document.querySelectorAll('[data-test]').forEach(button => button.onclick = async () => { const data = new URLSearchParams({proxy_id:button.dataset.test, domain:$('#test-domain').value}); const r = await (await fetch('/api/test-proxy', {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body:data})).json(); notify(r.message, r.ok); });
 }
+$('#domain-form').onsubmit = async event => { event.preventDefault(); const r = await post('/api/domain', event.target); notify(r.message, r.ok); if (r.ok) { await refresh(); } };
+$('#update-check').onclick = async () => { const r = await (await fetch('/api/update', {method:'POST'})).json(); notify(r.message, r.ok); await refresh(); };
 $('#profile-form').onsubmit = async event => { event.preventDefault(); const r = await post('/api/profile', event.target); notify(r.message, r.ok); if (r.ok) { event.target.reset(); await refresh(); } };
 $('#proxy-form').onsubmit = async event => { event.preventDefault(); const r = await post('/api/proxy', event.target); notify(r.message, r.ok); if (r.ok) { event.target.reset(); await refresh(); } };
 refresh().catch(error => notify(String(error), false));
