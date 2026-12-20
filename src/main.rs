@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const APP_NAME: &str = "Rune";
 const DEFAULT_UI_PORT: u16 = 8765;
@@ -32,6 +32,9 @@ struct ProxyProfile {
     endpoint: String,
     ssh_target: Option<String>,
     ssh_local_port: Option<u16>,
+    cloudflare_destination: Option<String>,
+    proxy_username: Option<String>,
+    proxy_password: Option<String>,
     identity_file: Option<PathBuf>,
     no_proxy: String,
 }
@@ -42,6 +45,7 @@ enum ProxyKind {
     Http,
     Socks5,
     SshSocks5,
+    CloudflareTcp,
 }
 
 #[derive(Clone, Debug)]
@@ -77,6 +81,7 @@ impl ProxyKind {
             Self::Http => "http",
             Self::Socks5 => "socks5",
             Self::SshSocks5 => "ssh-socks5",
+            Self::CloudflareTcp => "cloudflare-tcp",
         }
     }
 
@@ -85,6 +90,7 @@ impl ProxyKind {
             "http" | "https" => Self::Http,
             "socks5" | "socks" => Self::Socks5,
             "ssh-socks5" | "ssh" => Self::SshSocks5,
+            "cloudflare-tcp" | "cloudflare" => Self::CloudflareTcp,
             _ => Self::Direct,
         }
     }
@@ -132,9 +138,10 @@ Commands:
   profile add --id ID --name NAME [--proxy PROXY_ID] [--data-dir PATH] [--codex-home PATH]
   profile remove --id ID
   proxy list
-  proxy add --id ID --name NAME --kind direct|http|socks5|ssh-socks5
+  proxy add --id ID --name NAME --kind direct|http|socks5|ssh-socks5|cloudflare-tcp
              [--endpoint HOST:PORT] [--ssh-target USER@HOST]
              [--local-port PORT] [--identity-file PATH]
+             [--cloudflare-destination HOST:PORT] [--username USER --password PASSWORD]
   proxy remove --id ID
   launch PROFILE_ID [--proxy PROXY_ID] [--executable PATH] [--dry-run]
   test-proxy PROXY_ID [--domain DOMAIN]
@@ -281,9 +288,20 @@ fn proxy_command(args: &[String]) -> Result<(), String> {
                         .map_err(|_| "--local-port must be a number")
                 })
                 .transpose()?;
+            let cloudflare_destination = optional_option(args, "--cloudflare-destination");
+            let proxy_username = optional_option(args, "--username");
+            let proxy_password = optional_option(args, "--password");
             let identity_file = optional_option(args, "--identity-file").map(PathBuf::from);
             if kind == ProxyKind::SshSocks5 && ssh_target.is_none() {
                 return Err(String::from("ssh-socks5 requires --ssh-target USER@HOST"));
+            }
+            if kind == ProxyKind::CloudflareTcp && endpoint.trim().is_empty() {
+                return Err(String::from("cloudflare-tcp requires --endpoint HOSTNAME"));
+            }
+            if proxy_username.is_some() != proxy_password.is_some() {
+                return Err(String::from(
+                    "--username and --password must be provided together",
+                ));
             }
             config.proxies.push(ProxyProfile {
                 id: id.clone(),
@@ -292,6 +310,9 @@ fn proxy_command(args: &[String]) -> Result<(), String> {
                 endpoint,
                 ssh_target,
                 ssh_local_port,
+                cloudflare_destination,
+                proxy_username,
+                proxy_password,
                 identity_file,
                 no_proxy: String::from("127.0.0.1,localhost"),
             });
@@ -508,6 +529,12 @@ fn schedule_self_update(source: &Path, arguments: &[String]) -> Result<(), Strin
     let script = r#"param([string]$Source,[string]$Target,[string[]]$Arguments)
 Start-Sleep -Seconds 2
 Copy-Item -LiteralPath $Source -Destination $Target -Force
+$SourceDirectory = Split-Path -Parent $Source
+$TargetDirectory = Split-Path -Parent $Target
+$BundledCloudflared = Join-Path $SourceDirectory 'cloudflared.exe'
+if (Test-Path -LiteralPath $BundledCloudflared) {
+  Copy-Item -LiteralPath $BundledCloudflared -Destination (Join-Path $TargetDirectory 'cloudflared.exe') -Force
+}
 Remove-Item -LiteralPath $Source -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 Start-Process -FilePath $Target -ArgumentList $Arguments
@@ -759,7 +786,102 @@ fn prepare_proxy(proxy: &ProxyProfile) -> Result<ProxyRuntime, String> {
                 tunnel: Some(tunnel),
             })
         }
+        ProxyKind::CloudflareTcp => {
+            let hostname = normalize_domain(&proxy.endpoint)?;
+            let destination = proxy
+                .cloudflare_destination
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or("127.0.0.1:8444");
+            let destination = endpoint_host_port(destination)?;
+            let port = proxy.ssh_local_port.unwrap_or(18084);
+            let mut cloudflared = Command::new(cloudflared_executable());
+            cloudflared
+                .args([
+                    "access",
+                    "tcp",
+                    "--hostname",
+                    &hostname,
+                    "--destination",
+                    &destination,
+                    "--url",
+                    &format!("127.0.0.1:{port}"),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let mut tunnel = cloudflared
+                .spawn()
+                .map_err(|error| format!("start Cloudflare TCP bridge: {error}"))?;
+            if !wait_for_tcp("127.0.0.1", port, Duration::from_secs(8)) {
+                let _ = tunnel.kill();
+                let _ = tunnel.wait();
+                return Err(format!(
+                    "Cloudflare TCP bridge did not open 127.0.0.1:{port} within 8 seconds"
+                ));
+            }
+            let endpoint = proxy_endpoint_with_auth(
+                "http",
+                &format!("127.0.0.1:{port}"),
+                proxy.proxy_username.as_deref(),
+                proxy.proxy_password.as_deref(),
+            );
+            let mut environment = BTreeMap::new();
+            environment.insert(String::from("HTTP_PROXY"), endpoint.clone());
+            environment.insert(String::from("HTTPS_PROXY"), endpoint.clone());
+            environment.insert(String::from("ALL_PROXY"), endpoint.clone());
+            environment.insert(String::from("NO_PROXY"), proxy.no_proxy.clone());
+            Ok(ProxyRuntime {
+                chromium_proxy: Some(endpoint),
+                environment,
+                tunnel: Some(tunnel),
+            })
+        }
     }
+}
+
+fn cloudflared_executable() -> PathBuf {
+    let executable_name = if cfg!(windows) {
+        "cloudflared.exe"
+    } else {
+        "cloudflared"
+    };
+    if let Ok(current_executable) = env::current_exe() {
+        if let Some(directory) = current_executable.parent() {
+            let bundled = directory.join(executable_name);
+            if bundled.is_file() {
+                return bundled;
+            }
+        }
+    }
+    PathBuf::from(executable_name)
+}
+
+fn proxy_endpoint_with_auth(
+    scheme: &str,
+    address: &str,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> String {
+    match (username, password) {
+        (Some(username), Some(password)) => format!(
+            "{scheme}://{}:{}@{address}",
+            percent_encode(username),
+            percent_encode(password)
+        ),
+        _ => format!("{scheme}://{address}"),
+    }
+}
+
+fn percent_encode(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
 }
 
 fn normalized_proxy_endpoint(proxy: &ProxyProfile) -> Result<String, String> {
@@ -806,6 +928,20 @@ fn test_proxy(proxy: &ProxyProfile, domain: Option<&str>) -> Result<String, Stri
         }
         return Ok(result);
     }
+    if proxy.kind == ProxyKind::CloudflareTcp {
+        let runtime = prepare_proxy(proxy)?;
+        let local = proxy.ssh_local_port.unwrap_or(18084);
+        let result = if wait_for_tcp("127.0.0.1", local, Duration::from_secs(1)) {
+            format!("Cloudflare TCP bridge is reachable at 127.0.0.1:{local}")
+        } else {
+            format!("Cloudflare TCP bridge is not reachable at 127.0.0.1:{local}")
+        };
+        if let Some(mut tunnel) = runtime.tunnel {
+            let _ = tunnel.kill();
+            let _ = tunnel.wait();
+        }
+        return Ok(result);
+    }
     let endpoint = normalized_proxy_endpoint(proxy)?;
     let address = endpoint_host_port(&endpoint)?;
     if wait_for_socket(&address, Duration::from_secs(5)) {
@@ -827,14 +963,14 @@ fn test_route(proxy: &ProxyProfile, domain: &str) -> Result<String, String> {
             let endpoint = normalized_proxy_endpoint(proxy)?;
             let address = endpoint_host_port(&endpoint)?;
             let mut stream = open_socket(&address, Duration::from_secs(8))?;
-            http_proxy_connect(&mut stream, &domain)?;
+            http_proxy_connect(&mut stream, &domain, proxy_credentials(proxy))?;
             Ok(format!("HTTP proxy connected to {domain}:443"))
         }
         ProxyKind::Socks5 => {
             let endpoint = normalized_proxy_endpoint(proxy)?;
             let address = endpoint_host_port(&endpoint)?;
             let stream = open_socket(&address, Duration::from_secs(8))?;
-            socks5_connect(stream, &domain)?;
+            socks5_connect(stream, &domain, proxy_credentials(proxy))?;
             Ok(format!("SOCKS5 proxy connected to {domain}:443"))
         }
         ProxyKind::SshSocks5 => {
@@ -842,12 +978,25 @@ fn test_route(proxy: &ProxyProfile, domain: &str) -> Result<String, String> {
             let local = proxy.ssh_local_port.unwrap_or(10808);
             let address = format!("127.0.0.1:{local}");
             let result = open_socket(&address, Duration::from_secs(8))
-                .and_then(|stream| socks5_connect(stream, &domain));
+                .and_then(|stream| socks5_connect(stream, &domain, proxy_credentials(proxy)));
             if let Some(mut tunnel) = runtime.tunnel {
                 let _ = tunnel.kill();
                 let _ = tunnel.wait();
             }
             result.map(|_| format!("SSH SOCKS5 tunnel connected to {domain}:443"))
+        }
+        ProxyKind::CloudflareTcp => {
+            let runtime = prepare_proxy(proxy)?;
+            let local = proxy.ssh_local_port.unwrap_or(18084);
+            let address = format!("127.0.0.1:{local}");
+            let result = open_socket(&address, Duration::from_secs(8)).and_then(|mut stream| {
+                http_proxy_connect(&mut stream, &domain, proxy_credentials(proxy))
+            });
+            if let Some(mut tunnel) = runtime.tunnel {
+                let _ = tunnel.kill();
+                let _ = tunnel.wait();
+            }
+            result.map(|_| format!("Cloudflare TCP bridge connected to {domain}:443"))
         }
     }
 }
@@ -886,9 +1035,21 @@ fn normalize_domain(value: &str) -> Result<String, String> {
     Ok(String::from(host))
 }
 
-fn http_proxy_connect(stream: &mut TcpStream, domain: &str) -> Result<(), String> {
+fn http_proxy_connect(
+    stream: &mut TcpStream,
+    domain: &str,
+    credentials: Option<(&str, &str)>,
+) -> Result<(), String> {
+    let authorization = credentials
+        .map(|(username, password)| {
+            format!(
+                "Proxy-Authorization: Basic {}\r\n",
+                base64_encode(format!("{username}:{password}").as_bytes())
+            )
+        })
+        .unwrap_or_default();
     let request = format!(
-        "CONNECT {domain}:443 HTTP/1.1\r\nHost: {domain}:443\r\nProxy-Connection: Keep-Alive\r\n\r\n"
+        "CONNECT {domain}:443 HTTP/1.1\r\nHost: {domain}:443\r\n{authorization}Proxy-Connection: Keep-Alive\r\n\r\n"
     );
     stream
         .write_all(request.as_bytes())
@@ -906,15 +1067,56 @@ fn http_proxy_connect(stream: &mut TcpStream, domain: &str) -> Result<(), String
     }
 }
 
-fn socks5_connect(mut stream: TcpStream, domain: &str) -> Result<(), String> {
+fn socks5_connect(
+    mut stream: TcpStream,
+    domain: &str,
+    credentials: Option<(&str, &str)>,
+) -> Result<(), String> {
+    let greeting = if credentials.is_some() {
+        [5, 2, 0, 2]
+    } else {
+        [5, 1, 0, 0]
+    };
     stream
-        .write_all(&[5, 1, 0])
+        .write_all(&greeting[..if credentials.is_some() { 4 } else { 3 }])
         .map_err(|error| format!("write SOCKS5 greeting: {error}"))?;
     let mut greeting = [0_u8; 2];
     stream
         .read_exact(&mut greeting)
         .map_err(|error| format!("read SOCKS5 greeting: {error}"))?;
-    if greeting != [5, 0] {
+    if greeting[0] != 5 {
+        return Err(format!(
+            "SOCKS5 proxy selected unsupported method {}",
+            greeting[1]
+        ));
+    }
+    if let Some((username, password)) = credentials {
+        if greeting[1] != 2 {
+            return Err(format!(
+                "SOCKS5 proxy selected unsupported method {}",
+                greeting[1]
+            ));
+        }
+        if username.len() > 255 || password.len() > 255 {
+            return Err(String::from("SOCKS5 credentials are longer than 255 bytes"));
+        }
+        let mut authentication = Vec::with_capacity(username.len() + password.len() + 3);
+        authentication.push(1);
+        authentication.push(username.len() as u8);
+        authentication.extend(username.as_bytes());
+        authentication.push(password.len() as u8);
+        authentication.extend(password.as_bytes());
+        stream
+            .write_all(&authentication)
+            .map_err(|error| format!("write SOCKS5 authentication: {error}"))?;
+        let mut authentication_response = [0_u8; 2];
+        stream
+            .read_exact(&mut authentication_response)
+            .map_err(|error| format!("read SOCKS5 authentication response: {error}"))?;
+        if authentication_response != [1, 0] {
+            return Err(String::from("SOCKS5 proxy rejected username and password"));
+        }
+    } else if greeting[1] != 0 {
         return Err(format!(
             "SOCKS5 proxy selected unsupported method {}",
             greeting[1]
@@ -964,6 +1166,41 @@ fn socks5_connect(mut stream: TcpStream, domain: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn proxy_credentials(proxy: &ProxyProfile) -> Option<(&str, &str)> {
+    match (
+        proxy.proxy_username.as_deref(),
+        proxy.proxy_password.as_deref(),
+    ) {
+        (Some(username), Some(password)) => Some((username, password)),
+        _ => None,
+    }
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut output = String::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        let first = bytes[index];
+        let second = bytes.get(index + 1).copied();
+        let third = bytes.get(index + 2).copied();
+        output.push(TABLE[(first >> 2) as usize] as char);
+        output.push(TABLE[((first & 0x03) << 4 | second.unwrap_or(0) >> 4) as usize] as char);
+        output.push(match second {
+            Some(second) => {
+                TABLE[((second & 0x0f) << 2 | third.unwrap_or(0) >> 6) as usize] as char
+            }
+            None => '=',
+        });
+        output.push(match third {
+            Some(third) => TABLE[(third & 0x3f) as usize] as char,
+            None => '=',
+        });
+        index += 3;
+    }
+    output
+}
+
 fn endpoint_host_port(endpoint: &str) -> Result<String, String> {
     let without_scheme = endpoint
         .split_once("://")
@@ -1008,7 +1245,14 @@ fn open_socket(address: &str, timeout: Duration) -> Result<TcpStream, String> {
 }
 
 fn wait_for_socket(address: &str, timeout: Duration) -> bool {
-    open_socket(address, timeout).is_ok()
+    let started = Instant::now();
+    while started.elapsed() < timeout {
+        if open_socket(address, Duration::from_millis(200)).is_ok() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    false
 }
 
 fn wait_for_tcp(host: &str, port: u16, timeout: Duration) -> bool {
@@ -1103,6 +1347,18 @@ fn serialize_config(config: &AppConfig) -> String {
                 .unwrap_or_default()
         ));
         out.push_str(&format!(
+            "cloudflare_destination={}\n",
+            escape(proxy.cloudflare_destination.as_deref().unwrap_or_default())
+        ));
+        out.push_str(&format!(
+            "proxy_username={}\n",
+            escape(proxy.proxy_username.as_deref().unwrap_or_default())
+        ));
+        out.push_str(&format!(
+            "proxy_password={}\n",
+            escape(proxy.proxy_password.as_deref().unwrap_or_default())
+        ));
+        out.push_str(&format!(
             "identity_file={}\n",
             escape(
                 &proxy
@@ -1154,6 +1410,9 @@ fn parse_config(text: &str) -> Result<AppConfig, String> {
                     endpoint: get_value(values, "endpoint"),
                     ssh_target: optional_value(values, "ssh_target"),
                     ssh_local_port: parse_optional_port(values, "ssh_local_port")?,
+                    cloudflare_destination: optional_value(values, "cloudflare_destination"),
+                    proxy_username: optional_value(values, "proxy_username"),
+                    proxy_password: optional_value(values, "proxy_password"),
                     identity_file: optional_value(values, "identity_file").map(PathBuf::from),
                     no_proxy: optional_value(values, "no_proxy")
                         .unwrap_or_else(|| String::from("127.0.0.1,localhost")),
@@ -1182,6 +1441,13 @@ fn parse_config(text: &str) -> Result<AppConfig, String> {
                     .parse()
                     .map_err(|_| String::from("ui_port must be a number"))?;
             }
+            if let Some(value) = optional_value(values, "github_repo") {
+                config.github_repo = value;
+            }
+            if let Some(value) = optional_value(values, "auto_update") {
+                config.auto_update = value == "true";
+            }
+            config.test_domain = optional_value(values, "test_domain");
             config.chatgpt_executable =
                 optional_value(values, "chatgpt_executable").map(PathBuf::from);
         }
@@ -1607,8 +1873,28 @@ fn add_proxy_from_form(
                 .map_err(|_| String::from("local port must be a number"))
         })
         .transpose()?;
+    let cloudflare_destination = fields
+        .get("cloudflare_destination")
+        .filter(|value| !value.is_empty())
+        .cloned();
+    let proxy_username = fields
+        .get("username")
+        .filter(|value| !value.is_empty())
+        .cloned();
+    let proxy_password = fields
+        .get("password")
+        .filter(|value| !value.is_empty())
+        .cloned();
     if kind == ProxyKind::SshSocks5 && ssh_target.is_none() {
         return Err(String::from("SSH SOCKS5 requires an SSH target"));
+    }
+    if kind == ProxyKind::CloudflareTcp && id.is_empty() {
+        return Err(String::from("Cloudflare TCP requires a proxy ID"));
+    }
+    if proxy_username.is_some() != proxy_password.is_some() {
+        return Err(String::from(
+            "username and password must be provided together",
+        ));
     }
     let mut config = state
         .config
@@ -1624,6 +1910,9 @@ fn add_proxy_from_form(
         endpoint,
         ssh_target,
         ssh_local_port,
+        cloudflare_destination,
+        proxy_username,
+        proxy_password,
         identity_file: None,
         no_proxy: String::from("127.0.0.1,localhost"),
     });
@@ -1723,12 +2012,19 @@ fn config_json(config: &AppConfig, config_path: &Path, update_status: &str) -> S
         .iter()
         .map(|proxy| {
             format!(
-                r#"{{"id":"{}","name":"{}","kind":"{}","endpoint":"{}","ssh_target":"{}"}}"#,
+                r#"{{"id":"{}","name":"{}","kind":"{}","endpoint":"{}","ssh_target":"{}","cloudflare_destination":"{}","auth_configured":{}}}"#,
                 json_escape(&proxy.id),
                 json_escape(&proxy.name),
                 proxy.kind.as_str(),
                 json_escape(&proxy.endpoint),
-                json_escape(proxy.ssh_target.as_deref().unwrap_or_default())
+                json_escape(proxy.ssh_target.as_deref().unwrap_or_default()),
+                json_escape(
+                    proxy
+                        .cloudflare_destination
+                        .as_deref()
+                        .unwrap_or_default()
+                ),
+                proxy.proxy_username.is_some() && proxy.proxy_password.is_some()
             )
         })
         .collect::<Vec<_>>()
@@ -1820,10 +2116,13 @@ const UI_HTML: &str = r#"<!doctype html>
       <form id="proxy-form">
         <label>ID<input name="id" placeholder="de-vps" required pattern="[A-Za-z0-9_-]+"></label>
         <label>Display name<input name="name" placeholder="Germany VPS" required></label>
-        <label>Mode<select name="kind"><option value="socks5">SOCKS5</option><option value="http">HTTP</option><option value="ssh-socks5">SSH dynamic SOCKS5</option><option value="direct">Direct</option></select></label>
-        <label>Endpoint<input name="endpoint" placeholder="127.0.0.1:1080"></label>
+        <label>Mode<select name="kind"><option value="socks5">SOCKS5</option><option value="http">HTTP</option><option value="ssh-socks5">SSH dynamic SOCKS5</option><option value="cloudflare-tcp">Cloudflare Tunnel TCP</option><option value="direct">Direct</option></select></label>
+        <label>Endpoint or Cloudflare hostname<input name="endpoint" placeholder="127.0.0.1:1080 or proxy.rune.ing"></label>
         <label>SSH target<input name="ssh_target" placeholder="user@server.example"></label>
         <label>SSH local port<input name="local_port" placeholder="10808"></label>
+        <label>Cloudflare destination<input name="cloudflare_destination" placeholder="127.0.0.1:8444"></label>
+        <label>Proxy username<input name="username" placeholder="optional"></label>
+        <label>Proxy password<input type="password" name="password" placeholder="optional"></label>
         <button type="submit">Save proxy profile</button>
       </form>
     </div>

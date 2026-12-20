@@ -18,18 +18,19 @@ Rune is a Windows launcher and local control panel. It manages account instance 
 - direct leaves the child process environment unchanged.
 - http and socks5 apply a Chromium --proxy-server argument and the standard proxy environment variables.
 - ssh-socks5 starts the local Windows OpenSSH client with ssh -N -D, waits for the local port, and routes the ChatGPT process through that local SOCKS5 listener.
+- cloudflare-tcp starts cloudflared access tcp with the configured hostname and destination, then routes the ChatGPT process through a local HTTP proxy endpoint.
 
 A domain-aware connection test can issue an HTTP CONNECT or SOCKS5 CONNECT handshake for the configured domain on port 443. It reports the proxy handshake result and keeps the TLS payload untouched.
 
 ## Data boundaries
 
-The manager stores profile metadata, directory paths, route endpoints, SSH target names, and optional identity-file paths. It does not implement OAuth, token migration, API reverse proxying, TLS interception, conversation collection, or system proxy mutation.
+The manager stores profile metadata, directory paths, route endpoints, SSH target names, optional identity-file paths, and optional proxy credentials. It does not implement OAuth, token migration, API reverse proxying, TLS interception, conversation collection, or system proxy mutation.
 
-The local control panel accepts requests only on 127.0.0.1. It has no account or credential form. The executable is intentionally configurable because Microsoft Store package paths can change between releases.
+The local control panel accepts requests only on 127.0.0.1. It has no account login form and accepts proxy credentials only when the user explicitly configures a proxy route. The executable is intentionally configurable because Microsoft Store package paths can change between releases.
 
 ## Windows assumptions
 
-The automatic discovery path uses PowerShell Get-AppxPackage -Name OpenAI.ChatGPT and searches the package directory for ChatGPT.exe. If the package layout changes, users can pass --executable explicitly. SSH mode expects the Windows OpenSSH ssh.exe command to be available in PATH.
+The automatic discovery path uses PowerShell Get-AppxPackage -Name OpenAI.ChatGPT and searches the package directory for ChatGPT.exe. If the package layout changes, users can pass --executable explicitly. SSH mode expects the Windows OpenSSH ssh.exe command to be available in PATH. Cloudflare Tunnel mode expects cloudflared.exe beside Rune or available in PATH.
 
 ## Future extension points
 

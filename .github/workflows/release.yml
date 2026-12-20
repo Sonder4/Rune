@@ -20,9 +20,12 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - name: Build release
         run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Download Cloudflare Tunnel client
+        shell: pwsh
+        run: Invoke-WebRequest -UseBasicParsing -Uri https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe -OutFile cloudflared.exe
       - name: Package Windows executable
         shell: pwsh
-        run: Compress-Archive -Path target/x86_64-pc-windows-msvc/release/rune.exe -DestinationPath rune-windows-x64.zip -Force
+        run: Compress-Archive -Path target/x86_64-pc-windows-msvc/release/rune.exe, cloudflared.exe -DestinationPath rune-windows-x64.zip -Force
       - name: Publish GitHub release
         shell: pwsh
         run: gh release create $env:GITHUB_REF_NAME rune-windows-x64.zip --generate-notes
