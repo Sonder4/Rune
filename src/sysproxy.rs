@@ -9,7 +9,6 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const KEY: &str = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
@@ -211,8 +210,9 @@ fn write_auto_config(url: Option<&str>) -> Result<(), String> {
 }
 
 fn powershell(script: &str, environment: &[(&str, &str)]) -> Result<String, String> {
-    let mut command = Command::new("powershell");
-    command.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script]);
+    let mut command = crate::pwsh::command();
+    let script = format!("{}\n{script}", crate::POWERSHELL_PRELUDE);
+    command.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script]);
     for (name, value) in environment {
         command.env(name, value);
     }
