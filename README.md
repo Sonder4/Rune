@@ -17,6 +17,9 @@ A Windows-focused launcher for running multiple official ChatGPT desktop instanc
 - Sends ChatGPT through a local gateway on 127.0.0.1, so proxy passwords never appear in a command line or URL.
 - While a Rune-launched ChatGPT runs on Windows, routes the browser's ChatGPT sign-in pages through the same route with a PAC script, and restores the previous setting afterwards.
 - Uses the supplied dog illustration as the Windows application icon.
+- Opens `.runecard` flash cards: a 3D holo card that carries the access key and redeems it with one click.
+- Finds, installs and updates the ChatGPT desktop app, checks Chrome, and detects PowerShell 7.
+- Minimizes to the tray while ChatGPT runs; clicking the running indicator closes ChatGPT and quits Rune.
 - Offers a local browser control panel bound to 127.0.0.1.
 - Performs domain-aware HTTP CONNECT and SOCKS5 CONNECT checks through configured routes.
 
@@ -32,6 +35,26 @@ rune.exe launch main
 ~~~
 
 The key is checked through `proxy.rune.ing` before it is saved. Each key is its own account on the proxy, so one key can be revoked without touching the others.
+
+## Flash cards
+
+A `.runecard` file is a flash card with the access key sealed inside. Drag it onto the Rune window (or click there to pick it) and Rune redeems it by itself; a card opened with Rune from Explorer waits for the 兑换 button. Redeeming activates the key and starts ChatGPT.
+
+On the card page:
+
+- Drag the card to turn it; the 翻面 link shows the back.
+- Double-click the card, or drag it past the edge of the window, to fly it out onto the desktop at half the screen height, with no frame or background. It tilts with the mouse, and the mouse wheel zooms it.
+- Press Esc (the hint is shown at the bottom of the screen) to send it back into Rune.
+
+Cards are packed from layer images and the card metadata:
+
+~~~text
+rune.exe card pack --layers DIR --meta META.json --gift GIFT.json --out CARD.runecard
+rune.exe card info CARD.runecard
+rune.exe card render CARD.runecard --out card.png
+~~~
+
+`card info` never prints the key.
 
 ## Browser sign-in
 

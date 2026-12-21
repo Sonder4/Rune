@@ -942,7 +942,6 @@ mod imp {
         escape_down: bool,
         /// When the pointer last moved or the card was touched.
         last_input: Instant,
-        log: Option<std::fs::File>,
     }
 
     impl Session {
@@ -999,7 +998,6 @@ mod imp {
                 cursor,
                 escape_down: unsafe { GetAsyncKeyState(VK_ESCAPE) } as u16 & 0x8000 != 0,
                 last_input: Instant::now(),
-                log: std::env::var_os("RUNE_FLOAT_LOG").and_then(|path| std::fs::File::create(path).ok()),
             })
         }
 
@@ -1020,13 +1018,9 @@ mod imp {
             )
         }
 
-        fn recall(&mut self, home: Option<Spot>, why: &str) {
+        fn recall(&mut self, home: Option<Spot>) {
             if matches!(self.leg, Leg::Back { .. } | Leg::Fade { .. }) {
                 return;
-            }
-            if let Some(log) = &mut self.log {
-                use std::io::Write;
-                let _ = writeln!(log, "recall: {why} home {}", home.is_some());
             }
             let now = Instant::now();
             // Let the card turn idly on the way back, as it does inside Rune.
@@ -1074,7 +1068,7 @@ mod imp {
 
             let escape = unsafe { GetAsyncKeyState(VK_ESCAPE) } as u16 & 0x8000 != 0;
             if escape && !self.escape_down {
-                self.recall(home, "escape");
+                self.recall(home);
             }
             self.escape_down = escape;
 
@@ -1211,15 +1205,6 @@ mod imp {
             let measured = (spent / (render_w * render_h) as f32).min(self.cost * 1.6);
             let weight = if measured < self.cost { 0.3 } else { 0.1 };
             self.cost = (self.cost * (1.0 - weight) + measured * weight).clamp(1e-6, 1e-3);
-            if let Some(log) = &mut self.log {
-                use std::io::Write;
-                let _ = writeln!(
-                    log,
-                    "scale {scale:.2} render {render_w}x{render_h} {spent:.1}ms card {:.0} calm {calm} still {still} sharp {}",
-                    self.spot.width,
-                    self.sharp.is_none()
-                );
-            }
 
             let x0 = (self.spot.x - self.surface.origin.x as f32 - full_w * 0.5).round() as i32;
             let y0 = (self.spot.y - self.surface.origin.y as f32 - full_h * 0.5).round() as i32;
@@ -1319,7 +1304,7 @@ mod imp {
                 pump();
                 loop {
                     match commands.try_recv() {
-                        Ok(Command::Recall) => session.recall(home_now(), "rune"),
+                        Ok(Command::Recall) => session.recall(home_now()),
                         Ok(Command::Close) | Err(TryRecvError::Disconnected) => {
                             let _ = events.send(FloatEvent::Gone);
                             break 'trip;

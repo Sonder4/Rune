@@ -865,7 +865,7 @@ export component MainWindow inherits Window {
                 image-fit: fill;
             }
             card-touch := TouchArea {
-                mouse-cursor: root.card-loading ? default : self.pressed ? grabbing : grab;
+                mouse-cursor: root.card-loading ? default : pointer;
                 pointer-event(event) => {
                     if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
                         root.card-pointer(1, self.mouse-x, self.mouse-y);
