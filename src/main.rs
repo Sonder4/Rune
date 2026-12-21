@@ -1,3 +1,6 @@
+// rune.exe is a windowed program; commands run from a terminal attach to it in main().
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -9,7 +12,16 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod card;
+mod cardview;
+mod chatgpt;
+mod chrome;
+mod desktop;
+mod flow;
+mod float;
+mod tray;
 mod gateway;
+mod pwsh;
 mod sysproxy;
 
 const APP_NAME: &str = "Rune";
@@ -110,8 +122,18 @@ impl ProxyKind {
 }
 
 fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    // A double-clicked .runecard file arrives as the only argument.
+    let window = args.is_empty() || (args.len() == 1 && card::is_card_path(&args[0]));
+    if !window {
+        desktop::attach_parent_console();
+    }
     if let Err(error) = run() {
-        eprintln!("error: {error}");
+        if window {
+            desktop::show_error(&error);
+        } else {
+            eprintln!("error: {error}");
+        }
         std::process::exit(1);
     }
 }
@@ -119,8 +141,11 @@ fn main() {
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        // Double-clicking rune.exe opens the control panel.
-        None => ui_command(&[]),
+        // Double-clicking rune.exe opens the Rune window.
+        None => desktop::run(None),
+        Some(path) if args.len() == 1 && card::is_card_path(path) => {
+            desktop::run(Some(PathBuf::from(path)))
+        }
         Some("activate") => activate_command(&args[1..]),
         Some("selftest") => selftest_command(),
         Some("help") | Some("--help") | Some("-h") => {
@@ -136,8 +161,12 @@ fn run() -> Result<(), String> {
         Some("check-update") => update_command(false),
         Some("update") => update_command(true),
         Some("discover") => discover_command(),
+        Some("chatgpt") => chatgpt_command(&args[1..]),
+        Some("powershell") => powershell_command(&args[1..]),
+        Some("chrome") => chrome_command(&args[1..]),
         Some("doctor") => doctor_command(),
         Some("ui") => ui_command(&args[1..]),
+        Some("card") => card::command(&args[1..]),
         Some(command) => Err(format!(
             "unknown command '{command}'. Use 'help' to see commands."
         )),
@@ -148,7 +177,7 @@ fn print_usage() {
     println!(
         r#"{APP_NAME}
 
-Run without a command to open the control panel.
+Run without a command to open the Rune window.
 
 Commands:
   activate ACCESS-KEY
@@ -170,11 +199,33 @@ Commands:
   check-update
   update
   discover
+  chatgpt status
+      Show the installed ChatGPT desktop app and the latest published version.
+  chatgpt install | chatgpt update
+      Install ChatGPT, or update it to the latest version. The download uses the
+      Rune route when a key is activated.
+  powershell status
+      Show the PowerShell that Rune runs its scripts in.
+  powershell install | powershell update
+      Use an installed PowerShell 7.4 or newer; without one, download the official
+      portable PowerShell 7 (LTS) into Rune's folder, or update Rune's copy.
+  chrome status
+      Show the installed Google Chrome and the latest stable version.
+  chrome install | chrome update
+      Install Chrome, or update it to the latest stable version, with Google's signed
+      offline installer. Updating a Chrome installed for all users asks for permission.
+  chrome download DIR
+      Download the installer into DIR and check its signature, without running it.
   doctor
   ui [--port PORT]
+      Advanced: a local web page for several profiles and custom routes.
+  card pack --layers DIR --meta FILE [--gift FILE | --key-file FILE] --out FILE.runecard
+  card info FILE.runecard
+  card render FILE.runecard --out FILE.png [--yaw DEG] [--pitch DEG] [--time S] [--width PX]
+      Build, inspect or preview a Rune flash card. Open a .runecard file to redeem it.
   selftest
 
-The UI listens on 127.0.0.1 only. Each isolated profile receives its own
+The web page listens on 127.0.0.1 only. Each isolated profile receives its own
 user-data-dir and CODEX_HOME. Proxy settings are scoped to the child process; on
 Windows the browser's ChatGPT sign-in pages use the same route while ChatGPT runs.
 No OAuth tokens are read, stored, or forwarded by this program.
@@ -482,7 +533,7 @@ fn latest_release(repo: &str) -> Result<ReleaseInfo, String> {
         "$ErrorActionPreference='Stop'; $release=Invoke-RestMethod -Headers @{'User-Agent'='Rune'} -Uri '",
     ) + &api_url
         + "'; $asset=$release.assets | Where-Object { $_.name -eq 'rune-windows-x64.zip' } | Select-Object -First 1; if ($asset) { [Console]::WriteLine($release.tag_name + '|' + $asset.browser_download_url) } else { [Console]::WriteLine($release.tag_name + '|') }";
-    let output = Command::new("powershell")
+    let output = pwsh::command()
         .args([
             "-NoProfile",
             "-ExecutionPolicy",
@@ -524,7 +575,7 @@ fn download_update_asset(asset_url: &str) -> Result<PathBuf, String> {
         "$ErrorActionPreference='Stop'; $zip=Join-Path $env:TEMP 'Rune-latest.zip'; $dir=Join-Path $env:TEMP ('Rune-update-' + [guid]::NewGuid()); Invoke-WebRequest -UseBasicParsing -Uri '",
     ) + asset_url
         + "' -OutFile $zip; Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force; $source=Get-ChildItem -LiteralPath $dir -Filter 'rune.exe' -File -Recurse | Select-Object -First 1; if (-not $source) { throw 'rune.exe was not found in the release archive' }; [Console]::WriteLine($source.FullName)";
-    let output = Command::new("powershell")
+    let output = pwsh::command()
         .args([
             "-NoProfile",
             "-ExecutionPolicy",
@@ -574,7 +625,7 @@ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 if ($Arguments -and $Arguments.Count -gt 0) { Start-Process -FilePath $Target -ArgumentList $Arguments } else { Start-Process -FilePath $Target }
 "#;
     fs::write(&script_path, script).map_err(|error| format!("write update helper: {error}"))?;
-    Command::new("powershell")
+    pwsh::command()
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&script_path)
         .arg(source)
@@ -623,6 +674,340 @@ fn discover_command() -> Result<(), String> {
     Ok(())
 }
 
+fn chatgpt_command(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        None | Some("status") => {
+            match chatgpt::installed() {
+                Some(app) => println!(
+                    "Installed: ChatGPT {} ({})\n    {}",
+                    app.version,
+                    app.package,
+                    app.executable.display()
+                ),
+                None => println!("Installed: no"),
+            }
+            match chatgpt::latest() {
+                Ok(release) => println!("Latest: {}\n    {}", release.version, release.url),
+                Err(error) => println!("Latest: unknown ({error})"),
+            }
+            Ok(())
+        }
+        Some("install") | Some("update") => {
+            let path = config_path()?;
+            let directory = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+            let message = ensure_latest_chatgpt(&load_config()?, &directory, &|status, fraction| {
+                // Download progress rewrites one line; other steps get their own line.
+                if fraction.is_some() {
+                    print!("\r{status}    ");
+                    let _ = std::io::stdout().flush();
+                } else {
+                    println!("{status}");
+                }
+            })?;
+            println!();
+            println!("{message}");
+            Ok(())
+        }
+        _ => Err(String::from("use 'chatgpt status', 'chatgpt install' or 'chatgpt update'")),
+    }
+}
+
+/// Opens the activated Rune route for a download. Returns `None` when no key is
+/// activated or the route cannot be opened; the download then goes direct.
+fn download_route(
+    config: &AppConfig,
+    report: Progress,
+) -> Option<(ProxyRuntime, gateway::Gateway)> {
+    if !key_activated(config) {
+        return None;
+    }
+    let proxy = find_proxy(config, KEY_PROXY_ID).ok()?;
+    report("正在连接线路…", None);
+    let opened = prepare_proxy(proxy).and_then(|runtime| {
+        let upstream = runtime
+            .upstream
+            .clone()
+            .ok_or_else(|| String::from("the Rune route has no upstream"))?;
+        let gateway = gateway::start(upstream, "DIRECT")?;
+        Ok((runtime, gateway))
+    });
+    match opened {
+        Ok(route) => Some(route),
+        Err(error) => {
+            report(&format!("线路暂时连不上（{error}），改为直接下载…"), None);
+            None
+        }
+    }
+}
+
+/// Reports a step of a long task: what is happening and, for a download, how much of it
+/// is done (0.0 to 1.0).
+type Progress<'a> = &'a dyn Fn(&str, Option<f32>);
+
+/// Installs ChatGPT when it is missing, or updates it when a newer version is published.
+fn ensure_latest_chatgpt(
+    config: &AppConfig,
+    config_dir: &Path,
+    report: Progress,
+) -> Result<String, String> {
+    if !cfg!(windows) {
+        return Err(String::from("ChatGPT installs are available on Windows"));
+    }
+    report("正在检查 ChatGPT 的最新版本…", None);
+    let current = chatgpt::installed();
+    let release = chatgpt::latest()?;
+    if let Some(app) = &current {
+        if chatgpt::compare_versions(&app.version, &release.version) != std::cmp::Ordering::Less {
+            return Ok(format!("ChatGPT 已经是最新版本（{}）。", app.version));
+        }
+        if chatgpt_running() {
+            return Err(String::from(
+                "ChatGPT 正在运行。请先完全退出它（也看看右下角的托盘），再更新。",
+            ));
+        }
+    }
+    let route = download_route(config, report);
+    let proxy = route.as_ref().map(|(_, gateway)| gateway.proxy_url());
+    let file = chatgpt::download(&release, proxy.as_deref(), &config_dir.join("downloads"), report)?;
+    drop(route);
+    report(&format!("正在安装 ChatGPT {}，需要一两分钟…", release.version), None);
+    chatgpt::install_package(&file, &release.sha256)?;
+    let _ = fs::remove_file(&file);
+    match chatgpt::installed() {
+        Some(app) if current.is_some() => Ok(format!("ChatGPT 已更新到 {}。", app.version)),
+        Some(app) => Ok(format!("ChatGPT {} 已安装好。", app.version)),
+        None => Err(String::from(
+            "安装命令完成了，但没有找到 ChatGPT。请在 Microsoft Store 里安装 OpenAI 发布的 ChatGPT。",
+        )),
+    }
+}
+
+fn powershell_command(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        None | Some("status") => {
+            match pwsh::refresh() {
+                Some(shell) => println!(
+                    "PowerShell {} ({})\n    {}",
+                    shell.version,
+                    if shell.bundled { "Rune's copy" } else { "installed" },
+                    shell.path.display()
+                ),
+                None => println!("PowerShell 7: none (7.4 or newer is used)"),
+            }
+            println!(
+                "Windows PowerShell: {}",
+                pwsh::windows_version().unwrap_or_else(|| String::from("not found"))
+            );
+            match pwsh::latest(None) {
+                Ok(version) => println!("Latest LTS: {version}"),
+                Err(error) => println!("Latest LTS: unknown ({error})"),
+            }
+            Ok(())
+        }
+        Some("install") | Some("update") => {
+            let shell = ensure_powershell(&load_config()?, &|status, fraction| {
+                if fraction.is_some() {
+                    print!("\r{status}    ");
+                    let _ = std::io::stdout().flush();
+                } else {
+                    println!("{status}");
+                }
+            })?;
+            println!();
+            println!(
+                "PowerShell {}（{}）：{}",
+                shell.version,
+                if shell.bundled { "Rune 自带" } else { "系统已安装" },
+                shell.path.display()
+            );
+            Ok(())
+        }
+        _ => Err(String::from(
+            "use 'powershell status', 'powershell install' or 'powershell update'",
+        )),
+    }
+}
+
+/// Makes sure Rune's scripts run in PowerShell 7. An installed PowerShell 7.4 or newer is
+/// used as it is; otherwise Rune downloads the latest LTS into its own folder, or updates
+/// its copy, through the Rune route when a key is activated. Until it is ready, and when
+/// this fails, scripts keep running in Windows PowerShell 5.1 (or Rune's older copy).
+fn ensure_powershell(config: &AppConfig, report: Progress) -> Result<pwsh::Shell, String> {
+    if !cfg!(windows) {
+        return Err(String::from("PowerShell 7 is set up on Windows"));
+    }
+    report("正在查找 PowerShell 7…", None);
+    let current = pwsh::refresh();
+    if let Some(shell) = current.as_ref().filter(|shell| !shell.bundled) {
+        return Ok(shell.clone());
+    }
+    report("正在检查 PowerShell 7 的最新版本…", None);
+    // The version list is small and usually reachable directly; the route is opened only
+    // when it is not, or for the download itself.
+    let mut route = None;
+    let latest = match pwsh::latest(None) {
+        Ok(version) => version,
+        Err(direct_error) => {
+            route = download_route(config, report);
+            let proxy = route.as_ref().map(|(_, gateway)| gateway.proxy_url());
+            match (pwsh::latest(proxy.as_deref()), current.clone()) {
+                (Ok(version), _) => version,
+                (Err(_), Some(shell)) => return Ok(shell),
+                (Err(error), None) if route.is_some() => return Err(error),
+                (Err(_), None) => return Err(direct_error),
+            }
+        }
+    };
+    if let Some(shell) = current.filter(|shell| !pwsh::needs_download(Some(shell), &latest)) {
+        return Ok(shell);
+    }
+    if route.is_none() {
+        route = download_route(config, report);
+    }
+    let proxy = route.as_ref().map(|(_, gateway)| gateway.proxy_url());
+    let installed = pwsh::install(&latest, proxy.as_deref(), report);
+    drop(route);
+    installed
+}
+
+fn chrome_command(args: &[String]) -> Result<(), String> {
+    let print = |status: &str, fraction: Option<f32>| {
+        if fraction.is_some() {
+            print!("\r{status}    ");
+            let _ = std::io::stdout().flush();
+        } else {
+            println!("{status}");
+        }
+    };
+    match args.first().map(String::as_str) {
+        None | Some("status") => {
+            match chrome::installed() {
+                Some(app) => {
+                    println!(
+                        "Chrome {} ({})",
+                        app.version,
+                        if app.system { "all users" } else { "this user" }
+                    );
+                    if let Some(pending) = &app.pending {
+                        println!("    {pending} is ready and takes over when Chrome restarts");
+                    }
+                    println!("    {}", app.executable.display());
+                }
+                None => println!("Chrome: not installed"),
+            }
+            match chrome::latest(None) {
+                Ok(version) => println!("Latest stable: {version}"),
+                Err(error) => println!("Latest stable: unknown ({error})"),
+            }
+            Ok(())
+        }
+        Some("install") | Some("update") => {
+            let path = config_path()?;
+            let config_dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+            let (message, _) = ensure_chrome(&load_config()?, &config_dir, &print)?;
+            println!();
+            println!("{message}");
+            Ok(())
+        }
+        Some("download") => {
+            let directory = args
+                .get(1)
+                .map(PathBuf::from)
+                .ok_or_else(|| String::from("use 'chrome download DIR'"))?;
+            let config = load_config()?;
+            let system = chrome::installed().is_some_and(|app| app.system);
+            let (latest, route) = chrome_latest(&config, &print)?;
+            let route = route.or_else(|| download_route(&config, &print));
+            let proxy = route.as_ref().map(|(_, gateway)| gateway.proxy_url());
+            let file = chrome::download(&latest, system, proxy.as_deref(), &directory, &print)?;
+            drop(route);
+            let signer = chrome::verify(&file)?;
+            println!();
+            println!("{}\n    signed by {signer}", file.display());
+            Ok(())
+        }
+        _ => Err(String::from(
+            "use 'chrome status', 'chrome install', 'chrome update' or 'chrome download DIR'",
+        )),
+    }
+}
+
+/// The latest stable Chrome: asked directly, and through the Rune route when that fails.
+/// Returns the route when it was opened, so a download can reuse it.
+fn chrome_latest(
+    config: &AppConfig,
+    report: Progress,
+) -> Result<(String, Option<(ProxyRuntime, gateway::Gateway)>), String> {
+    match chrome::latest(None) {
+        Ok(version) => Ok((version, None)),
+        Err(direct_error) => {
+            let route = download_route(config, report);
+            let proxy = route.as_ref().map(|(_, gateway)| gateway.proxy_url());
+            match chrome::latest(proxy.as_deref()) {
+                Ok(version) => Ok((version, route)),
+                Err(error) if route.is_some() => Err(error),
+                Err(_) => Err(direct_error),
+            }
+        }
+    }
+}
+
+/// Installs Google Chrome when it is missing, or updates it when Google has published a
+/// newer stable version than the one Chrome runs after its next restart. The installer
+/// downloads through the Rune route when a key is activated.
+/// Returns what happened and the latest stable version.
+fn ensure_chrome(
+    config: &AppConfig,
+    config_dir: &Path,
+    report: Progress,
+) -> Result<(String, String), String> {
+    if !cfg!(windows) {
+        return Err(String::from("Chrome installs are available on Windows"));
+    }
+    report("正在检查 Chrome 的最新版本…", None);
+    let current = chrome::installed();
+    let (latest, route) = chrome_latest(config, report)?;
+    if let Some(app) = current.as_ref().filter(|app| !chrome::needs_update(app, &latest)) {
+        let message = match &app.pending {
+            Some(pending) => format!("Chrome {pending} 已经下载好，重启 Chrome 后生效。"),
+            None => format!("Chrome 已经是最新版本（{}）。", app.version),
+        };
+        return Ok((message, latest));
+    }
+    let system = current.as_ref().is_some_and(|app| app.system);
+    let route = route.or_else(|| download_route(config, report));
+    let proxy = route.as_ref().map(|(_, gateway)| gateway.proxy_url());
+    let file = chrome::download(&latest, system, proxy.as_deref(), &config_dir.join("downloads"), report)?;
+    drop(route);
+    report(
+        if system {
+            "正在更新 Chrome。Windows 会询问是否允许，请点「是」…"
+        } else if current.is_some() {
+            "正在更新 Chrome…"
+        } else {
+            "正在安装 Chrome，需要一两分钟…"
+        },
+        None,
+    );
+    chrome::run_installer(&file, system)?;
+    let _ = fs::remove_file(&file);
+    match chrome::installed() {
+        Some(app) if chrome::needs_update(&app, &latest) => Err(format!(
+            "Chrome 安装程序结束了，但版本还是 {}。请再试一次。",
+            app.current()
+        )),
+        Some(app) => {
+            let message = match (&app.pending, &current) {
+                (Some(pending), _) => format!("Chrome {pending} 已就绪，重启 Chrome 后生效。"),
+                (None, Some(_)) => format!("Chrome 已更新到 {}。", app.version),
+                (None, None) => format!("Chrome {} 已安装好。", app.version),
+            };
+            Ok((message, latest))
+        }
+        None => Err(String::from("安装程序完成了，但没有找到 Chrome。")),
+    }
+}
+
 fn doctor_command() -> Result<(), String> {
     let path = config_path()?;
     let config = load_config()?;
@@ -645,6 +1030,18 @@ fn doctor_command() -> Result<(), String> {
             .map(|path| format!("{}", path.display()))
             .unwrap_or_else(|| String::from("auto-discover"))
     );
+    match pwsh::selected() {
+        Some(shell) => println!(
+            "PowerShell: {}{} ({})",
+            shell.version,
+            if shell.bundled { ", Rune's copy" } else { "" },
+            shell.path.display()
+        ),
+        None => println!(
+            "PowerShell: Windows PowerShell {} (no PowerShell 7.4+; run 'powershell install')",
+            pwsh::windows_version().unwrap_or_default()
+        ),
+    }
     for profile in &config.profiles {
         println!(
             "profile {}: user-data={} [{}], CODEX_HOME={} [{}]",
@@ -690,8 +1087,10 @@ fn ui_command(args: &[String]) -> Result<(), String> {
         config_path: config_path()?,
         update_status: Mutex::new(String::from("Checking GitHub releases...")),
         launch: Mutex::new(LaunchState::default()),
+        app: Mutex::new(AppState::default()),
     });
     spawn_update_check(&state);
+    spawn_app_scan(&state);
     println!("{APP_NAME} UI: {address}");
     println!("Rune 正在运行。使用 ChatGPT 期间请不要关闭这个窗口。");
     open_browser(&address);
@@ -724,11 +1123,12 @@ fn launch_profile(
             "ChatGPT 已经在运行（也可能缩在右下角的托盘里）。请先完全退出它，再从 Rune 启动，这样它才会走 Rune 的线路。",
         ));
     }
+    // A pinned path goes stale when an update moves the app to a new package folder.
     let executable = executable_override
-        .or_else(|| config.chatgpt_executable.clone())
+        .or_else(|| config.chatgpt_executable.clone().filter(|path| path.is_file()))
         .or_else(discover_chatgpt)
         .ok_or_else(|| {
-            String::from("没有找到官方 ChatGPT 桌面版。请先在 Microsoft Store 安装 OpenAI 发布的 ChatGPT，或用 --executable 指定 ChatGPT.exe。")
+            String::from("没有找到官方 ChatGPT 桌面版。请先点「安装 ChatGPT」（命令行：rune chatgpt install），或用 --executable 指定 ChatGPT.exe。")
         })?;
 
     let proxy_id = proxy_override.or(profile.proxy_id.as_deref());
@@ -813,11 +1213,41 @@ fn route_error(error: &gateway::OpenError) -> String {
     }
 }
 
+/// Every message launch_profile reports once ChatGPT has started begins with this.
+const LAUNCHED: &str = "ChatGPT 已启动";
+
+/// Ends ChatGPT and waits until it is really gone. taskkill returns before Windows has
+/// torn the processes down, so a check straight after it can still see them; ChatGPT's
+/// helpers can also take a moment, so it is asked again every few seconds.
+fn close_chatgpt() -> Result<(), String> {
+    if !cfg!(windows) {
+        return Err(String::from("only available on Windows"));
+    }
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut asked = None::<Instant>;
+    loop {
+        if asked.map_or(true, |at| at.elapsed() >= Duration::from_secs(3)) {
+            background_command("taskkill")
+                .args(["/IM", "ChatGPT.exe", "/T", "/F"])
+                .output()
+                .map_err(|error| format!("关闭 ChatGPT 失败：{error}"))?;
+            asked = Some(Instant::now());
+        }
+        thread::sleep(Duration::from_millis(400));
+        if !chatgpt_running() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(String::from("ChatGPT 没有完全退出。请在右下角托盘里退出它。"));
+        }
+    }
+}
+
 fn chatgpt_running() -> bool {
     if !cfg!(windows) {
         return false;
     }
-    Command::new("tasklist")
+    background_command("tasklist")
         .args(["/FI", "IMAGENAME eq ChatGPT.exe", "/NH"])
         .output()
         .map(|output| {
@@ -891,7 +1321,7 @@ fn prepare_proxy(proxy: &ProxyProfile) -> Result<ProxyRuntime, String> {
                 .as_deref()
                 .ok_or_else(|| String::from("ssh-socks5 proxy has no ssh target"))?;
             let port = proxy.ssh_local_port.unwrap_or(10808);
-            let mut ssh = Command::new("ssh");
+            let mut ssh = background_command("ssh");
             ssh.arg("-N")
                 .arg("-D")
                 .arg(format!("127.0.0.1:{port}"))
@@ -929,7 +1359,7 @@ fn prepare_proxy(proxy: &ProxyProfile) -> Result<ProxyRuntime, String> {
                 .unwrap_or(KEY_ROUTE_DESTINATION);
             let destination = endpoint_host_port(destination)?;
             let port = proxy.ssh_local_port.unwrap_or_else(free_local_port);
-            let mut cloudflared = Command::new(cloudflared_executable());
+            let mut cloudflared = background_command(cloudflared_executable());
             cloudflared
                 .args([
                     "access",
@@ -1167,6 +1597,15 @@ fn key_activated(config: &AppConfig) -> bool {
             .profiles
             .iter()
             .any(|profile| profile.id == KEY_PROFILE_ID)
+}
+
+/// The access key the Rune route uses now, if one is activated.
+fn active_key(config: &AppConfig) -> Option<&str> {
+    config
+        .proxies
+        .iter()
+        .find(|proxy| proxy.id == KEY_PROXY_ID)
+        .and_then(|proxy| proxy.proxy_password.as_deref())
 }
 
 /// Checks the key against the Rune route and returns a config that uses it.
@@ -1655,15 +2094,8 @@ fn discover_chatgpt() -> Option<PathBuf> {
     if !cfg!(windows) {
         return None;
     }
-    let script = r#"$package = Get-AppxPackage -Name 'OpenAI.ChatGPT' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($package) { $candidate = Get-ChildItem -LiteralPath $package.InstallLocation -Filter 'ChatGPT.exe' -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1; if ($candidate) { $candidate.FullName } }"#;
-    if let Ok(output) = Command::new("powershell")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
-        .output()
-    {
-        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !path.is_empty() {
-            return Some(PathBuf::from(path));
-        }
+    if let Some(app) = chatgpt::installed() {
+        return Some(app.executable);
     }
     // Installer builds outside the Microsoft Store.
     for base in [env::var_os("LOCALAPPDATA"), env::var_os("ProgramFiles")]
@@ -1698,10 +2130,39 @@ fn command_line_preview(command: &Command) -> String {
     }
 }
 
+/// A helper process (PowerShell, curl, cloudflared, …). On Windows it gets no console
+/// window of its own, so nothing flashes on screen when the windowed app runs it.
+pub(crate) fn background_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+/// Windows PowerShell 5.1, hidden: the fallback until PowerShell 7 is ready (see
+/// `pwsh::command`, which every script uses). A PSModulePath inherited from a PowerShell 7
+/// terminal points 5.1 at Core-only modules, and then even Get-FileHash is "not
+/// recognized"; without the variable 5.1 builds its own default.
+pub(crate) fn windows_powershell() -> Command {
+    let mut command = background_command("powershell");
+    command.env_remove("PSModulePath");
+    command
+}
+
+/// Starts every PowerShell script: output and errors in UTF-8, not the
+/// console code page, so Rust can read Chinese messages.
+pub(crate) const POWERSHELL_PRELUDE: &str =
+    "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $OutputEncoding = [Text.Encoding]::UTF8";
+
 fn open_browser(url: &str) {
     #[cfg(windows)]
     {
-        let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+        let _ = background_command("cmd").args(["/C", "start", "", url]).spawn();
     }
     #[cfg(target_os = "linux")]
     {
@@ -1718,6 +2179,7 @@ struct ServerState {
     config_path: PathBuf,
     update_status: Mutex<String>,
     launch: Mutex<LaunchState>,
+    app: Mutex<AppState>,
 }
 
 #[derive(Default)]
@@ -1725,6 +2187,53 @@ struct LaunchState {
     running: bool,
     ok: bool,
     status: String,
+}
+
+/// The ChatGPT desktop app as the home page shows it.
+#[derive(Default)]
+struct AppState {
+    checked: bool,
+    installed: Option<String>,
+    latest: Option<String>,
+    busy: bool,
+    ok: bool,
+    status: String,
+}
+
+fn scan_app(state: &ServerState) {
+    let installed = chatgpt::installed().map(|app| app.version);
+    let latest = chatgpt::latest();
+    if let Err(error) = &latest {
+        eprintln!("ChatGPT version check skipped: {error}");
+    }
+    if let Ok(mut app) = state.app.lock() {
+        app.checked = true;
+        app.installed = installed;
+        app.latest = latest.ok().map(|release| release.version);
+    }
+}
+
+fn spawn_app_scan(state: &Arc<ServerState>) {
+    let state = Arc::clone(state);
+    thread::spawn(move || scan_app(&state));
+}
+
+fn app_json(app: &AppState) -> String {
+    let optional = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(|value| format!("\"{}\"", json_escape(value)))
+            .unwrap_or_else(|| String::from("null"))
+    };
+    format!(
+        r#"{{"checked":{},"installed":{},"latest":{},"busy":{},"ok":{},"status":"{}"}}"#,
+        app.checked,
+        optional(&app.installed),
+        optional(&app.latest),
+        app.busy,
+        app.ok,
+        json_escape(&app.status)
+    )
 }
 
 fn serve_ui(state: Arc<ServerState>, port: u16) -> Result<(), String> {
@@ -1813,13 +2322,82 @@ fn handle_http(mut stream: TcpStream, state: Arc<ServerState>) -> Result<(), Str
                 .lock()
                 .map(|status| status.clone())
                 .unwrap_or_default();
+            let app = state
+                .app
+                .lock()
+                .map(|app| app_json(&app))
+                .unwrap_or_else(|_| String::from("null"));
             let json = format!(
-                r#"{{"activated":{activated},"running":{running},"ok":{ok},"status":"{}","version":"{}","update":"{}"}}"#,
+                r#"{{"activated":{activated},"running":{running},"ok":{ok},"status":"{}","version":"{}","update":"{}","app":{app}}}"#,
                 json_escape(&status),
                 env!("CARGO_PKG_VERSION"),
                 json_escape(&update)
             );
             write_response(&mut stream, 200, "application/json; charset=utf-8", &json)
+        }
+        ("POST", "/api/chatgpt") => {
+            {
+                // Lock order: launch, then app (the launch handler uses the same order).
+                let launch = state
+                    .launch
+                    .lock()
+                    .map_err(|_| String::from("launch lock poisoned"))?;
+                if launch.running {
+                    return api_result(
+                        &mut stream,
+                        Err(String::from("ChatGPT 正在通过 Rune 运行。请先退出 ChatGPT，再安装或更新。")),
+                    );
+                }
+                let mut app = state
+                    .app
+                    .lock()
+                    .map_err(|_| String::from("app lock poisoned"))?;
+                if app.busy {
+                    return api_result(&mut stream, Err(String::from("正在安装或更新 ChatGPT，请稍等。")));
+                }
+                app.busy = true;
+                app.ok = true;
+                app.status = String::from("正在检查 ChatGPT 的最新版本…");
+            }
+            let worker = Arc::clone(&state);
+            thread::spawn(move || {
+                let set = |status: &str, ok: bool, busy: bool| {
+                    if let Ok(mut app) = worker.app.lock() {
+                        app.status = String::from(status);
+                        app.ok = ok;
+                        app.busy = busy;
+                    }
+                };
+                let config = worker.config.lock().ok().map(|config| config.clone());
+                let directory = worker
+                    .config_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf();
+                let result = match config {
+                    Some(config) => ensure_latest_chatgpt(&config, &directory, &|status, _| {
+                        set(status, true, true)
+                    }),
+                    None => Err(String::from("config lock poisoned")),
+                };
+                // Rescan before clearing `busy` so the page never shows a stale version.
+                scan_app(&worker);
+                match result {
+                    Ok(message) => set(&message, true, false),
+                    Err(error) => {
+                        eprintln!("ChatGPT install error: {error}");
+                        set(&error, false, false);
+                    }
+                }
+            });
+            api_result(&mut stream, Ok(String::from("install request accepted")))
+        }
+        ("POST", "/api/chatgpt-store") => {
+            open_browser(&chatgpt::store_url());
+            api_result(
+                &mut stream,
+                Ok(String::from("已打开 Microsoft Store 里的 ChatGPT 页面。")),
+            )
         }
         ("POST", "/api/activate") => {
             let fields = parse_form(&body);
@@ -1845,15 +2423,8 @@ fn handle_http(mut stream: TcpStream, state: Arc<ServerState>) -> Result<(), Str
             api_result(&mut stream, result)
         }
         ("POST", "/api/close-chatgpt") => {
-            let result = if cfg!(windows) {
-                Command::new("taskkill")
-                    .args(["/IM", "ChatGPT.exe", "/T", "/F"])
-                    .output()
-                    .map(|_| String::from("已关闭正在运行的 ChatGPT，现在可以从 Rune 启动了。"))
-                    .map_err(|error| format!("关闭 ChatGPT 失败：{error}"))
-            } else {
-                Err(String::from("only available on Windows"))
-            };
+            let result = close_chatgpt()
+                .map(|()| String::from("已关闭正在运行的 ChatGPT，现在可以从 Rune 启动了。"));
             api_result(&mut stream, result)
         }
         ("GET", "/api/state") => {
@@ -1892,6 +2463,12 @@ fn handle_http(mut stream: TcpStream, state: Arc<ServerState>) -> Result<(), Str
                     return api_result(
                         &mut stream,
                         Err(String::from("ChatGPT 已经通过 Rune 在运行了。")),
+                    );
+                }
+                if state.app.lock().map(|app| app.busy).unwrap_or(false) {
+                    return api_result(
+                        &mut stream,
+                        Err(String::from("正在安装或更新 ChatGPT，完成后再启动。")),
                     );
                 }
                 *launch = LaunchState {
@@ -2292,6 +2869,12 @@ const HOME_HTML: &str = r##"<!doctype html>
     .links { margin-top: 22px; display: flex; gap: 18px; flex-wrap: wrap; font-size: .9rem; }
     .links a, .links button { color: #88a6ff; background: none; padding: 0; min-height: 0; font-weight: 600; text-decoration: none; }
     #ver { margin-top: 18px; color: #6f7b8c; font-size: .8rem; }
+    #app { margin-top: 14px; padding: 16px 20px; }
+    #app-text { color: #c8d2df; line-height: 1.6; }
+    #app-status { margin: 6px 0 0; line-height: 1.6; }
+    #app .row { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+    #app .row .secondary { margin-top: 12px; }
+    .linkbtn { margin-top: 12px; color: #88a6ff; background: none; padding: 0; min-height: 0; font-weight: 600; }
   </style>
 </head>
 <body>
@@ -2314,6 +2897,14 @@ const HOME_HTML: &str = r##"<!doctype html>
       <li>只有 ChatGPT 和它的登录页走这条线路，其他网站和软件照常。</li>
     </ol>
   </section>
+  <section class="card" id="app" hidden>
+    <div id="app-text">正在检查 ChatGPT…</div>
+    <p id="app-status"></p>
+    <div class="row">
+      <button class="secondary" id="app-btn" type="button" hidden></button>
+      <button class="linkbtn" id="store-btn" type="button" hidden>在 Microsoft Store 打开</button>
+    </div>
+  </section>
   <p id="status" role="status"></p>
   <div class="links">
     <button type="button" id="change-key" hidden>更换密钥</button>
@@ -2332,12 +2923,47 @@ async function refresh() {
   $('#activate').hidden = home.activated && !changingKey;
   $('#ready').hidden = !home.activated || changingKey;
   $('#change-key').hidden = !home.activated || changingKey;
-  $('#launch').disabled = home.running || busy;
-  $('#launch').textContent = home.running ? 'ChatGPT 运行中' : '启动 ChatGPT';
-  $('#close').hidden = !(home.status || '').includes('已经在运行');
+  const app = home.app || {};
+  const missing = app.checked && !app.installed;
+  $('#launch').disabled = home.running || busy || app.busy || missing;
+  $('#launch').textContent = home.running ? 'ChatGPT 运行中' : missing ? '请先安装 ChatGPT' : '启动 ChatGPT';
+  $('#close').hidden = !((home.status || '').includes('已经在运行') || (!app.busy && (app.status || '').includes('正在运行')));
   if (!busy && home.status) say(home.status, home.ok ? 'good' : 'bad');
+  showApp(app, home);
   $('#ver').textContent = 'Rune v' + home.version + (home.update ? ' · ' + home.update : '');
 }
+const newer = (a, b) => {
+  const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) { const d = (x[i] || 0) - (y[i] || 0); if (d) return d > 0; }
+  return false;
+};
+function showApp(app, home) {
+  $('#app').hidden = !app.checked && !app.busy;
+  let text, action = '';
+  if (!app.installed) {
+    text = '这台电脑还没有安装 ChatGPT 桌面版。' + (home.activated ? '' : '建议先激活密钥，下载会走 Rune 线路。');
+    action = '安装 ChatGPT';
+  } else if (app.latest && newer(app.latest, app.installed)) {
+    text = 'ChatGPT ' + app.installed + '，可以更新到 ' + app.latest + '。';
+    action = '更新 ChatGPT';
+  } else {
+    text = 'ChatGPT ' + app.installed + (app.latest ? '，已是最新版本。' : '');
+  }
+  $('#app-text').textContent = text;
+  $('#app-status').textContent = app.status || '';
+  $('#app-status').className = app.busy ? 'info' : app.ok ? 'good' : 'bad';
+  $('#app-btn').hidden = !action || app.busy;
+  $('#app-btn').textContent = action;
+  $('#app-btn').disabled = home.running;
+  $('#store-btn').hidden = app.busy || !(!app.installed || (app.status && !app.ok));
+}
+$('#app-btn').onclick = async () => {
+  $('#app-btn').disabled = true;
+  const result = await post('/api/chatgpt');
+  if (!result.ok) { $('#app-status').textContent = result.message; $('#app-status').className = 'bad'; }
+  refresh();
+};
+$('#store-btn').onclick = async () => { const result = await post('/api/chatgpt-store'); say(result.message, result.ok ? 'good' : 'bad'); };
 $('#key-form').onsubmit = async event => {
   event.preventDefault();
   busy = true; $('#activate-btn').disabled = true;

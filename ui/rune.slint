@@ -1,0 +1,1025 @@
+// The Rune window. Black, white and gray only. The main page is one thing at a time:
+// drop a flash card, or start ChatGPT. Everything else is checked quietly in the
+// background; the info page lists it.
+
+
+global Palette {
+    out property <color> text: #1a1a1a;
+    out property <color> muted: #6b6b6b;
+    out property <color> faint: #a3a3a3;
+    out property <color> line: #e8e8e8;
+    out property <color> track: #efefef;
+}
+
+component Link inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback clicked;
+    accessible-role: button;
+    accessible-label: root.text;
+    width: label.preferred-width;
+    height: label.preferred-height + 3px;
+    label := Text {
+        x: 0;
+        y: 0;
+        text: root.text;
+        font-size: 13px;
+        color: !root.enabled ? Palette.faint : Palette.text;
+    }
+    Rectangle {
+        x: 0;
+        y: root.height - 1px;
+        width: root.width;
+        height: 1px;
+        background: !root.enabled ? transparent : touch.has-hover ? Palette.text : #c4c4c4;
+        animate background { duration: 140ms; }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+component PrimaryButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback clicked;
+    accessible-role: button;
+    accessible-label: root.text;
+    height: 42px;
+    border-radius: 6px;
+    background: !root.enabled ? #e4e4e4 : touch.pressed ? #3a3a3a : touch.has-hover ? #2a2a2a : #111111;
+    animate background { duration: 140ms; }
+    Text {
+        text: root.text;
+        font-size: 14px;
+        font-weight: 600;
+        color: root.enabled ? #ffffff : #8c8c8c;
+        animate color { duration: 140ms; }
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+component OutlineButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback clicked;
+    accessible-role: button;
+    accessible-label: root.text;
+    width: label.preferred-width + 28px;
+    height: 32px;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: root.enabled ? Palette.text : #d0d0d0;
+    background: touch.has-hover && root.enabled ? #f4f4f4 : #ffffff;
+    animate background { duration: 140ms; }
+    label := Text {
+        text: root.text;
+        font-size: 13px;
+        color: root.enabled ? Palette.text : Palette.faint;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+component Field inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder;
+    in property <bool> enabled: true;
+    callback accepted;
+    height: 32px;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: input.has-focus ? Palette.text : #d4d4d4;
+    animate border-color { duration: 140ms; }
+    background: #ffffff;
+    Text {
+        x: 10px;
+        width: root.width - 20px;
+        height: root.height;
+        text: root.placeholder;
+        font-size: 13px;
+        color: Palette.faint;
+        vertical-alignment: center;
+        visible: input.text == "";
+    }
+    input := TextInput {
+        x: 10px;
+        width: root.width - 20px;
+        height: root.height;
+        font-size: 13px;
+        color: Palette.text;
+        vertical-alignment: center;
+        single-line: true;
+        enabled: root.enabled;
+        accessible-label: root.placeholder;
+        accepted => { root.accepted(); }
+    }
+}
+
+component Divider inherits Rectangle {
+    height: 1px;
+    background: Palette.line;
+}
+
+component Row inherits Rectangle {
+    in property <string> label;
+    HorizontalLayout {
+        padding-top: 13px;
+        padding-bottom: 13px;
+        spacing: 12px;
+        Text {
+            width: 72px;
+            text: root.label;
+            font-size: 13px;
+            color: Palette.muted;
+            vertical-alignment: center;
+        }
+        @children
+    }
+}
+
+
+// Four corner brackets, like a viewfinder.
+component Brackets inherits Rectangle {
+    in property <length> arm: 16px;
+    in property <length> weight: 1.5px;
+    in property <color> ink: Palette.text;
+    Rectangle { x: 0; y: 0; width: root.arm; height: root.weight; background: root.ink; }
+    Rectangle { x: 0; y: 0; width: root.weight; height: root.arm; background: root.ink; }
+    Rectangle { x: root.width - root.arm; y: 0; width: root.arm; height: root.weight; background: root.ink; }
+    Rectangle { x: root.width - root.weight; y: 0; width: root.weight; height: root.arm; background: root.ink; }
+    Rectangle { x: 0; y: root.height - root.weight; width: root.arm; height: root.weight; background: root.ink; }
+    Rectangle { x: 0; y: root.height - root.arm; width: root.weight; height: root.arm; background: root.ink; }
+    Rectangle { x: root.width - root.arm; y: root.height - root.weight; width: root.arm; height: root.weight; background: root.ink; }
+    Rectangle { x: root.width - root.weight; y: root.height - root.arm; width: root.weight; height: root.arm; background: root.ink; }
+}
+
+// Where a flash card goes: drop it here, or click to pick the file.
+component DropZone inherits Rectangle {
+    in property <bool> hover;
+    in property <bool> valid: true;
+    callback clicked;
+    property <bool> lit: root.hover || touch.has-hover;
+    property <float> period: root.hover ? 1100 : 3400;
+    accessible-role: button;
+    accessible-label: "选择闪卡文件";
+
+    frame := Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        border-radius: 14px;
+        border-width: 1px;
+        border-color: root.lit ? #cfcfcf : #e4e4e4;
+        background: root.hover ? #f6f6f6f2 : #fffffff0;
+        animate background, border-color { duration: 180ms; }
+        clip: true;
+
+        // A scan line sweeping down the zone, with a faint wake above it.
+        property <length> scan: Math.mod(animation-tick() / 1ms, root.period) / root.period * (self.height + 60px) - 30px;
+        Rectangle {
+            x: 0;
+            y: frame.scan - 36px;
+            width: frame.width;
+            height: 36px;
+            background: @linear-gradient(180deg, #11111100 0%, #1111110a 100%);
+        }
+        Rectangle {
+            x: 18px;
+            y: frame.scan;
+            width: frame.width - 36px;
+            height: 1px;
+            background: @linear-gradient(90deg, #11111100 0%, #11111166 50%, #11111100 100%);
+        }
+    }
+
+    Brackets {
+        x: root.lit ? -6px : 0;
+        y: root.lit ? -6px : 0;
+        width: root.width - 2 * self.x;
+        height: root.height - 2 * self.y;
+        animate x, y { duration: 220ms; easing: ease-out; }
+        arm: 18px;
+        ink: root.hover && !root.valid ? #b0b0b0 : Palette.text;
+    }
+
+    VerticalLayout {
+        alignment: center;
+        spacing: 0;
+        HorizontalLayout {
+            alignment: center;
+            padding-bottom: 14px;
+            // A small card with a line of text on it.
+            Rectangle {
+                width: 44px;
+                height: 28px;
+                border-radius: 4px;
+                border-width: 1.5px;
+                border-color: Palette.text;
+                y: root.hover ? -4px : 0;
+                animate y { duration: 220ms; easing: ease-out; }
+                Rectangle { x: 7px; y: 16px; width: 18px; height: 1.5px; background: Palette.text; }
+                Rectangle { x: 7px; y: 20.5px; width: 11px; height: 1.5px; background: #9a9a9a; }
+            }
+        }
+        Text {
+            text: root.hover ? (root.valid ? "松开，读取闪卡" : "这不是闪卡文件") : "拖入闪卡";
+            font-size: 17px;
+            font-weight: 600;
+            color: Palette.text;
+            horizontal-alignment: center;
+        }
+        Text {
+            text: root.hover ? (root.valid ? "兑换后自动启动 ChatGPT" : "闪卡的文件名以 .runecard 结尾") : "或点击选择 .runecard 文件";
+            font-size: 11.5px;
+            color: Palette.muted;
+            horizontal-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// The launch button: a disc in a ring of dots.
+// mode 0: ready (a slow comet), 1: `progress` done, 2: busy (a fast comet), 3: running.
+component Orb inherits Rectangle {
+    in property <string> label;
+    in property <string> sub;
+    in property <bool> enabled;
+    in property <int> mode;
+    in property <float> progress;
+    callback clicked;
+    // Hovering the running orb turns it into a stop button.
+    property <bool> ending: root.mode == 3 && root.enabled && touch.has-hover;
+    accessible-role: button;
+    accessible-label: root.label;
+    width: 200px;
+    height: 200px;
+
+    property <float> tick: animation-tick() / 1ms;
+    property <float> period: root.mode == 2 ? 1100 : 5200;
+    property <float> head: Math.mod(root.tick, root.period) / root.period * 60;
+    property <length> ring: 88px;
+
+    for dot[index] in 60: Rectangle {
+        property <angle> at: index * 6deg - 90deg;
+        property <float> behind: Math.mod(root.head - index + 60, 60);
+        x: root.width / 2 + root.ring * Math.cos(self.at) - 1.4px;
+        y: root.height / 2 + root.ring * Math.sin(self.at) - 1.4px;
+        width: 2.8px;
+        height: 2.8px;
+        border-radius: 1.4px;
+        background: Palette.text;
+        opacity: root.mode == 1 ? (index < root.progress * 60 ? 0.85 : 0.14)
+            : root.mode == 3 ? 0.22 + 0.5 * (0.5 + 0.5 * Math.sin(index * 24deg - root.tick * 0.15deg))
+            : 0.12 + 0.75 * Math.max(0, 1 - self.behind / 15);
+    }
+
+    halo := Rectangle {
+        property <length> size: touch.has-hover && root.enabled ? 142px : 126px;
+        x: (root.width - self.size) / 2;
+        y: (root.height - self.size) / 2;
+        width: self.size;
+        height: self.size;
+        border-radius: self.size / 2;
+        border-width: 1px;
+        border-color: #00000014;
+        animate size { duration: 260ms; easing: ease-out; }
+    }
+
+    disc := Rectangle {
+        x: (root.width - 116px) / 2;
+        y: (root.height - 116px) / 2;
+        width: 116px;
+        height: 116px;
+        border-radius: 58px;
+        border-width: root.mode != 0 && !root.ending ? 1px : 0;
+        border-color: Palette.text;
+        background: root.ending ? (touch.pressed ? #3a3a3a : #111111)
+            : root.mode != 0 ? #ffffff
+            : !root.enabled ? #e6e6e6
+            : touch.pressed ? #3a3a3a : touch.has-hover ? #262626 : #111111;
+        animate background { duration: 160ms; }
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.ending ? "结束" : root.label;
+                font-size: 18px;
+                font-weight: 600;
+                color: root.ending ? #ffffff : root.mode != 0 ? Palette.text : !root.enabled ? #8c8c8c : #ffffff;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: root.ending ? "关闭 ChatGPT 并退出" : root.sub;
+                font-size: 11px;
+                color: root.ending ? #bdbdbd : root.mode != 0 ? Palette.muted : !root.enabled ? #9a9a9a : #bdbdbd;
+                horizontal-alignment: center;
+            }
+        }
+        touch := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: root.enabled ? pointer : default;
+            clicked => { root.clicked(); }
+        }
+    }
+}
+
+// A small square button in the title strip. kind 0: flash card, 1: about, 2: minimize,
+// 3: close.
+component TitleButton inherits Rectangle {
+    in property <int> kind;
+    in property <string> label;
+    in property <bool> badge;
+    callback clicked;
+    accessible-role: button;
+    accessible-label: root.label;
+    width: 34px;
+    height: 28px;
+    border-radius: 6px;
+    background: touch.pressed ? #e6e6e6 : touch.has-hover ? (root.kind == 3 ? #111111 : #f0f0f0) : transparent;
+    animate background { duration: 120ms; }
+    property <color> ink: touch.has-hover && root.kind == 3 ? #ffffff : touch.has-hover ? Palette.text : #6b6b6b;
+    if root.kind == 0: Rectangle {
+        x: (parent.width - 10px) / 2;
+        y: (parent.height - 13px) / 2;
+        width: 10px;
+        height: 13px;
+        border-radius: 2px;
+        border-width: 1.2px;
+        border-color: root.ink;
+        Rectangle { x: 2.5px; y: 8px; width: 5px; height: 1.2px; background: root.ink; }
+    }
+    if root.kind == 1: Rectangle {
+        x: (parent.width - 13px) / 2;
+        y: (parent.height - 13px) / 2;
+        width: 13px;
+        height: 13px;
+        border-radius: 6.5px;
+        border-width: 1.2px;
+        border-color: root.ink;
+        Rectangle { x: 5.9px; y: 3px; width: 1.2px; height: 1.2px; background: root.ink; }
+        Rectangle { x: 5.9px; y: 5.4px; width: 1.2px; height: 4.6px; background: root.ink; }
+    }
+    if root.kind == 2: Rectangle {
+        x: (parent.width - 11px) / 2;
+        y: parent.height / 2;
+        width: 11px;
+        height: 1.2px;
+        background: root.ink;
+    }
+    if root.kind == 3: Text {
+        width: parent.width;
+        height: parent.height;
+        text: "×";
+        font-size: 18px;
+        color: root.ink;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    if root.badge: Rectangle {
+        x: parent.width / 2 + 4px;
+        y: parent.height / 2 - 8px;
+        width: 5px;
+        height: 5px;
+        border-radius: 2.5px;
+        background: Palette.text;
+    }
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "Rune";
+    no-frame: true;
+    icon: @image-url("../assets/rune-64.png");
+    width: 620px;
+    height: 392px;
+    background: #ffffff;
+    default-font-family: "Microsoft YaHei UI";
+    default-font-size: 13px;
+
+    // Set from Rust several times a second.
+    in property <bool> activated;
+    in property <string> key-label;
+    in property <bool> key-busy;
+    in property <string> app-text;
+    in property <string> app-action;
+    in property <string> chrome-text;
+    in property <string> chrome-action;
+    in property <string> shell-text;
+    in property <string> shell-action;
+    in property <string> primary-text: "启动 ChatGPT";
+    in property <bool> primary-enabled;
+    in property <string> extra-action;
+    in property <string> status;
+    in property <bool> status-error;
+    // 0: no bar, 1: `progress` is the done fraction, 2: busy without a known amount.
+    in property <int> progress-mode;
+    in property <float> progress;
+    in property <string> version-text;
+    in property <string> rune-update;
+
+    // The main page.
+    in property <image> flow-frame;
+    in property <string> orb-label: "启动";
+    in property <string> orb-sub: "ChatGPT";
+    in property <int> orb-mode;
+    in property <bool> orb-enabled;
+    // Something on the info page needs the user: a dot on its button.
+    in property <bool> attention;
+    // A file is being dragged over the window, and whether it is a flash card.
+    in property <bool> drop-hover;
+    in property <bool> drop-ok;
+
+    in-out property <bool> editing-key;
+    in-out property <bool> show-details;
+
+    callback activate-key(string);
+    callback app-action-clicked(string);
+    callback primary-clicked();
+    callback chrome-action-clicked();
+    callback shell-action-clicked();
+    callback extra-clicked();
+    callback rune-update-clicked();
+    callback pick-card();
+    // The frameless window's own title strip.
+    callback drag-window();
+    callback minimize-clicked();
+    callback close-clicked();
+
+    // The flash card page. 0: main page, 1: card page.
+    in property <int> screen;
+    in property <bool> has-card;
+    in property <image> card-frame;
+    in property <bool> card-loading;
+    in property <string> card-headline;
+    in property <string> card-subline;
+    in property <string> card-status;
+    in property <bool> card-status-error;
+    in property <string> card-primary;
+    in property <bool> card-primary-enabled;
+    in property <bool> card-links;
+    // Confetti drawn over the whole window.
+    in property <image> fx-frame;
+    in property <bool> fx-on;
+
+    // kind: 0 move, 1 press, 2 release, 3 pointer left the card.
+    callback card-pointer(int, length, length);
+    callback card-flip();
+    /// Lifts the card out of the window onto the desktop (or calls it back).
+    callback card-float();
+    callback card-primary-clicked();
+    callback card-later();
+    callback open-card();
+
+    // ---- The main page ------------------------------------------------------------
+    Image {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        source: root.flow-frame;
+        image-fit: fill;
+    }
+
+    // Not activated: a place to drop the card, or a field for a key typed by hand.
+    if !root.activated && !root.editing-key: DropZone {
+        x: (root.width - 300px) / 2;
+        y: 76px;
+        width: 300px;
+        height: 190px;
+        hover: root.drop-hover;
+        valid: root.drop-ok;
+        clicked => { root.pick-card(); }
+    }
+    if !root.activated && root.editing-key: VerticalLayout {
+        x: (root.width - 360px) / 2;
+        y: 124px;
+        width: 360px;
+        spacing: 12px;
+        Text {
+            text: "输入密钥";
+            font-size: 17px;
+            font-weight: 600;
+            color: Palette.text;
+            horizontal-alignment: center;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            main-key := Field {
+                placeholder: "ABC-XXXX-XXXX-XXXX-XXXX";
+                enabled: !root.key-busy;
+                accepted => { root.activate-key(self.text); }
+            }
+            OutlineButton {
+                text: root.key-busy ? "验证中" : "激活";
+                enabled: !root.key-busy && main-key.text != "";
+                clicked => { root.activate-key(main-key.text); }
+            }
+        }
+    }
+
+    // Activated: one button.
+    if root.activated: Orb {
+        x: (root.width - 200px) / 2;
+        y: 64px;
+        label: root.orb-label;
+        sub: root.orb-sub;
+        enabled: root.orb-enabled;
+        mode: root.orb-mode;
+        progress: root.progress;
+        clicked => { root.primary-clicked(); }
+    }
+
+    Text {
+        x: 80px;
+        y: 284px;
+        width: root.width - 160px;
+        height: 36px;
+        text: root.status;
+        font-size: 12px;
+        color: root.status-error ? Palette.text : Palette.muted;
+        font-weight: root.status-error ? 600 : 400;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+
+    main-track := Rectangle {
+        x: (root.width - 160px) / 2;
+        y: 324px;
+        width: 160px;
+        height: 1px;
+        clip: true;
+        background: root.progress-mode == 0 || root.activated ? transparent : Palette.track;
+        if root.progress-mode == 1 && !root.activated: Rectangle {
+            x: 0;
+            y: 0;
+            width: main-track.width * root.progress;
+            height: main-track.height;
+            background: Palette.text;
+            animate width { duration: 240ms; easing: ease-out; }
+        }
+        if root.progress-mode == 2 && !root.activated: Rectangle {
+            y: 0;
+            width: main-track.width * 0.3;
+            height: main-track.height;
+            x: Math.mod(animation-tick() / 1ms, 1400) / 1400 * main-track.width * 1.3 - main-track.width * 0.3;
+            background: Palette.text;
+        }
+    }
+
+    HorizontalLayout {
+        x: 0;
+        y: 334px;
+        width: root.width;
+        height: 22px;
+        alignment: center;
+        if root.extra-action != "": Link {
+            text: root.extra-action;
+            clicked => { root.extra-clicked(); }
+        }
+        if root.extra-action == "" && !root.activated && !root.key-busy: Link {
+            text: root.editing-key ? "用闪卡激活" : "手动输入密钥";
+            clicked => { root.editing-key = !root.editing-key; }
+        }
+    }
+
+    // ---- The info page: what Rune checks, and what can be done about it ----
+    Rectangle {
+        x: 0;
+        y: root.show-details ? 0px : 10px;
+        animate y { duration: 260ms; easing: ease-out; }
+        width: root.width;
+        height: root.height;
+        background: #ffffff;
+        opacity: root.show-details ? 1 : 0;
+        animate opacity { duration: 220ms; easing: ease-out; }
+        visible: self.opacity > 0.01;
+        TouchArea { }
+
+        HorizontalLayout {
+            padding-left: 28px;
+            padding-right: 28px;
+            padding-top: 24px;
+            padding-bottom: 20px;
+            spacing: 28px;
+
+            VerticalLayout {
+                width: 120px;
+                spacing: 2px;
+                Text {
+                    text: "Rune";
+                    font-size: 20px;
+                    font-weight: 600;
+                    color: Palette.text;
+                }
+                Text {
+                    text: root.version-text;
+                    font-size: 12px;
+                    color: Palette.muted;
+                }
+                Rectangle { vertical-stretch: 1; }
+                if root.rune-update != "": HorizontalLayout {
+                    alignment: start;
+                    padding-bottom: 12px;
+                    Link {
+                        text: root.rune-update;
+                        clicked => { root.rune-update-clicked(); }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    Link {
+                        text: "返回";
+                        enabled: root.show-details;
+                        clicked => { root.show-details = false; }
+                    }
+                }
+            }
+
+            VerticalLayout {
+            padding-top: 30px;
+            spacing: 0;
+            Divider { }
+            Row {
+                label: "密钥";
+                if !root.activated || root.editing-key: HorizontalLayout {
+                    spacing: 8px;
+                    key-field := Field {
+                        placeholder: "ABC-XXXX-XXXX-XXXX-XXXX";
+                        enabled: !root.key-busy;
+                        accepted => { root.activate-key(self.text); }
+                    }
+                    OutlineButton {
+                        text: root.key-busy ? "验证中" : "激活";
+                        enabled: !root.key-busy && key-field.text != "";
+                        clicked => { root.activate-key(key-field.text); }
+                    }
+                }
+                if root.activated && !root.editing-key: HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: root.key-label;
+                        color: Palette.text;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Link {
+                            text: "更换";
+                            enabled: !root.key-busy;
+                            clicked => { root.editing-key = true; }
+                        }
+                    }
+                }
+                if root.activated && root.editing-key && !root.key-busy: VerticalLayout {
+                    alignment: center;
+                    Link {
+                        text: "取消";
+                        clicked => { root.editing-key = false; }
+                    }
+                }
+            }
+            Divider { }
+            Row {
+                label: "ChatGPT";
+                Text {
+                    text: root.app-text;
+                    color: Palette.text;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    wrap: word-wrap;
+                }
+                if root.app-action != "": VerticalLayout {
+                    alignment: center;
+                    Link {
+                        text: root.app-action;
+                        clicked => { root.app-action-clicked(root.app-action); }
+                    }
+                }
+            }
+            Divider { }
+            Row {
+                label: "Chrome";
+                Text {
+                    text: root.chrome-text;
+                    color: Palette.text;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    wrap: word-wrap;
+                }
+                if root.chrome-action != "": VerticalLayout {
+                    alignment: center;
+                    Link {
+                        text: root.chrome-action;
+                        clicked => { root.chrome-action-clicked(); }
+                    }
+                }
+            }
+            Divider { }
+            Row {
+                label: "PowerShell";
+                Text {
+                    text: root.shell-text;
+                    color: Palette.text;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    wrap: word-wrap;
+                }
+                if root.shell-action != "": VerticalLayout {
+                    alignment: center;
+                    Link {
+                        text: root.shell-action;
+                        clicked => { root.shell-action-clicked(); }
+                    }
+                }
+            }
+            Divider { }
+
+            Rectangle { height: 8px; }
+            HorizontalLayout {
+                alignment: center;
+                height: 24px;
+                if root.extra-action != "": Link {
+                    text: root.extra-action;
+                    clicked => { root.extra-clicked(); }
+                }
+            }
+            Text {
+                text: root.status;
+                font-size: 12px;
+                color: root.status-error ? Palette.text : Palette.muted;
+                font-weight: root.status-error ? 600 : 400;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+                min-height: 36px;
+            }
+            track := Rectangle {
+                height: 2px;
+                clip: true;
+                background: root.progress-mode == 0 ? transparent : Palette.track;
+                if root.progress-mode == 1: Rectangle {
+                    x: 0;
+                    y: 0;
+                    width: track.width * root.progress;
+                    height: track.height;
+                    background: Palette.text;
+                    animate width { duration: 240ms; easing: ease-out; }
+                }
+                if root.progress-mode == 2: Rectangle {
+                    y: 0;
+                    width: track.width * 0.3;
+                    height: track.height;
+                    x: Math.mod(animation-tick() / 1ms, 1400) / 1400 * track.width * 1.3 - track.width * 0.3;
+                    background: Palette.text;
+                }
+            }
+            Rectangle { vertical-stretch: 1; }
+            }
+        }
+    }
+
+    // The flash card page slides in over the main page.
+    card-page := Rectangle {
+        x: 0;
+        y: root.screen == 1 ? 0px : 14px;
+        animate y { duration: 320ms; easing: ease-out; }
+        width: root.width;
+        height: root.height;
+        opacity: root.screen == 1 ? 1 : 0;
+        animate opacity { duration: 260ms; easing: ease-out; }
+        visible: self.opacity > 0.01;
+        background: #ffffff;
+        TouchArea { }
+
+        Text {
+            x: 340px;
+            y: 92px;
+            width: parent.width - 368px;
+            text: root.card-headline;
+            font-size: 20px;
+            font-weight: 600;
+            color: Palette.text;
+            overflow: elide;
+        }
+        Text {
+            x: 340px;
+            y: 124px;
+            width: parent.width - 368px;
+            text: root.card-subline;
+            font-size: 12px;
+            color: Palette.muted;
+            overflow: elide;
+        }
+
+        canvas := Rectangle {
+            x: 0;
+            y: 40px;
+            width: 330px;
+            height: 340px;
+
+            // While the card decodes: a quiet card-shaped placeholder with a light sweep.
+            if root.card-loading: Rectangle {
+                x: (parent.width - 198px) / 2;
+                y: (parent.height - 264px) / 2;
+                width: 198px;
+                height: 264px;
+                border-radius: 10px;
+                background: #f4f4f4;
+                clip: true;
+                Rectangle {
+                    y: 0;
+                    width: 90px;
+                    height: parent.height;
+                    x: Math.mod(animation-tick() / 1ms, 1300) / 1300 * (parent.width + 180px) - 90px;
+                    background: @linear-gradient(90deg, #f4f4f400 0%, #fbfbfb 50%, #f4f4f400 100%);
+                }
+            }
+            Image {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                source: root.card-frame;
+                image-fit: fill;
+            }
+            card-touch := TouchArea {
+                mouse-cursor: root.card-loading ? default : self.pressed ? grabbing : grab;
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                        root.card-pointer(1, self.mouse-x, self.mouse-y);
+                    } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+                        root.card-pointer(2, self.mouse-x, self.mouse-y);
+                    } else if event.kind == PointerEventKind.cancel {
+                        root.card-pointer(3, self.mouse-x, self.mouse-y);
+                    }
+                }
+                changed mouse-x => { root.card-pointer(0, self.mouse-x, self.mouse-y); }
+                changed mouse-y => { root.card-pointer(0, self.mouse-x, self.mouse-y); }
+                changed has-hover => {
+                    if !self.has-hover { root.card-pointer(3, self.mouse-x, self.mouse-y); }
+                }
+                double-clicked => { root.card-float(); }
+            }
+        }
+
+        Text {
+            x: 340px;
+            y: 226px;
+            width: parent.width - 368px;
+            height: 18px;
+            text: root.card-status;
+            font-size: 12px;
+            color: root.card-status-error ? Palette.text : Palette.muted;
+            font-weight: root.card-status-error ? 600 : 400;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+        PrimaryButton {
+            x: 340px;
+            y: 252px;
+            width: parent.width - 368px;
+            text: root.card-primary;
+            enabled: root.card-primary-enabled;
+            clicked => { root.card-primary-clicked(); }
+        }
+        HorizontalLayout {
+            x: 340px;
+            y: 312px;
+            width: parent.width - 368px;
+            height: 22px;
+            alignment: center;
+            spacing: 28px;
+            opacity: root.card-links ? 1 : 0;
+            animate opacity { duration: 200ms; }
+            Link {
+                text: "稍后";
+                enabled: root.card-links;
+                clicked => { root.card-later(); }
+            }
+            Link {
+                text: "翻面";
+                enabled: root.card-links;
+                clicked => { root.card-flip(); }
+            }
+        }
+    }
+
+    // Confetti. An image takes no input, so the page below stays usable.
+    if root.fx-on: Image {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        source: root.fx-frame;
+        image-fit: fill;
+    }
+
+    // The title strip, over every page: drag to move the window.
+    property <bool> on-main: root.screen == 0 && !root.show-details;
+    TouchArea {
+        x: 0;
+        y: 0;
+        width: root.width - 160px;
+        height: 44px;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                root.drag-window();
+            }
+        }
+    }
+    if root.on-main: Text {
+        x: 22px;
+        y: 14px;
+        text: "Rune";
+        font-size: 15px;
+        font-weight: 700;
+        color: Palette.text;
+    }
+    HorizontalLayout {
+        x: root.width - self.preferred-width - 8px;
+        y: 8px;
+        height: 28px;
+        spacing: 2px;
+        if root.on-main && root.has-card: TitleButton {
+            kind: 0;
+            label: "闪卡";
+            clicked => { root.open-card(); }
+        }
+        if root.on-main: TitleButton {
+            kind: 1;
+            label: "详情";
+            badge: root.attention;
+            clicked => { root.show-details = true; }
+        }
+        TitleButton {
+            kind: 2;
+            label: "最小化";
+            clicked => { root.minimize-clicked(); }
+        }
+        TitleButton {
+            kind: 3;
+            label: "关闭";
+            clicked => { root.close-clicked(); }
+        }
+    }
+
+    // A file dragged over a page without a drop zone.
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        property <bool> shown: root.drop-hover && (root.activated || root.editing-key || root.show-details || root.screen != 0);
+        opacity: self.shown ? 1 : 0;
+        animate opacity { duration: 160ms; }
+        visible: self.opacity > 0.01;
+        background: #ffffffe8;
+        Brackets {
+            x: 18px;
+            y: 18px;
+            width: parent.width - 36px;
+            height: parent.height - 36px;
+            arm: 22px;
+            ink: root.drop-ok ? Palette.text : #b0b0b0;
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 4px;
+            Text {
+                text: root.drop-ok ? "松开，读取闪卡" : "这不是闪卡文件";
+                font-size: 17px;
+                font-weight: 600;
+                color: Palette.text;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: root.drop-ok ? "兑换后自动启动 ChatGPT" : "闪卡的文件名以 .runecard 结尾";
+                font-size: 11.5px;
+                color: Palette.muted;
+                horizontal-alignment: center;
+            }
+        }
+    }
+}

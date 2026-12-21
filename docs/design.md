@@ -30,7 +30,7 @@ The local control panel accepts requests only on 127.0.0.1. It has no account lo
 
 ## Windows assumptions
 
-The automatic discovery path uses PowerShell Get-AppxPackage -Name OpenAI.ChatGPT and searches the package directory for ChatGPT.exe. If the package layout changes, users can pass --executable explicitly. SSH mode expects the Windows OpenSSH ssh.exe command to be available in PATH. Cloudflare Tunnel mode expects cloudflared.exe beside Rune or available in PATH.
+The automatic discovery path uses PowerShell Get-AppxPackage for the package names OpenAI.ChatGPT, OpenAI.ChatGPT-Desktop and OpenAI.Codex (the current ChatGPT desktop app ships as OpenAI.Codex with display name ChatGPT). It takes the ChatGPT.exe entry point from the package's AppxManifest.xml and falls back to searching the package directory for ChatGPT.exe. If the package layout changes, users can pass --executable explicitly. SSH mode expects the Windows OpenSSH ssh.exe command to be available in PATH. Cloudflare Tunnel mode expects cloudflared.exe beside Rune or available in PATH.
 
 ## Future extension points
 
@@ -43,7 +43,7 @@ The automatic discovery path uses PowerShell Get-AppxPackage -Name OpenAI.ChatGP
 
 Rune stores its GitHub repository, update preference, and test domain in the local config. Windows builds check the latest GitHub Release during launch and the local UI startup. A newer rune-windows-x64.zip is downloaded through PowerShell and a short-lived updater replaces the executable after Rune exits. The release workflow publishes that asset for tags beginning with v.
 
-The Windows manifest requests requireAdministrator. Windows shows UAC before Rune starts, which allows the launcher and its child process environment to run under the same approved elevation context.
+The Windows manifest (rune.manifest) requests asInvoker, so Rune starts as the normal user without a UAC prompt. build.rs embeds that file as written with /MANIFESTINPUT and /MANIFESTUAC:NO; letting link.exe generate the UAC fragment produced invalid XML and Windows refused to start the executable.
 
 ## Icon
 

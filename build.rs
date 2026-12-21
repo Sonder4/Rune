@@ -4,12 +4,22 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
+    slint_build::compile("ui/rune.slint").expect("compile ui/rune.slint");
     println!("cargo:rerun-if-changed=rune.manifest");
     println!("cargo:rerun-if-changed=assets/rune.ico");
     let host = env::var("HOST").unwrap_or_default();
     if env::var_os("CARGO_CFG_WINDOWS").is_some() && host.contains("windows") {
+        // Embed rune.manifest as written. Letting link.exe generate the UAC fragment from
+        // `/MANIFESTUAC:level=asInvoker` writes the value unquoted, which is invalid XML,
+        // and Windows then refuses to start rune.exe (side-by-side configuration error).
+        let manifest =
+            PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("rune.manifest");
         println!("cargo:rustc-link-arg-bin=rune=/MANIFEST:EMBED");
-        println!("cargo:rustc-link-arg-bin=rune=/MANIFESTUAC:level=asInvoker");
+        println!("cargo:rustc-link-arg-bin=rune=/MANIFESTUAC:NO");
+        println!(
+            "cargo:rustc-link-arg-bin=rune=/MANIFESTINPUT:{}",
+            manifest.display()
+        );
 
         let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
         let rc_path = out_dir.join("rune.rc");

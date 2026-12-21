@@ -1,5 +1,7 @@
 # Rune
 
+[![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-light.svg)](https://slint.dev)
+
 A Windows-focused launcher for running multiple official ChatGPT desktop instances with isolated login profiles and process-scoped network routes.
 
 ## What it does
@@ -112,3 +114,8 @@ See docs/design.md for the detailed flow, security model, and known platform ass
 ## License
 
 MIT
+
+## Credits
+
+- The window is built with [Slint](https://slint.dev) under the Slint Royalty-free License; the badge above is its required attribution.
+- The flash card effect is ported from [holo-card-3d](https://github.com/deepslit/holo-card-3d) (MIT).
