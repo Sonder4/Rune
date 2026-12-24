@@ -1,0 +1,26 @@
+[Unit]
+Description=Rune ChatGPT update relay
+After=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=rune-update
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/rune-update
+EnvironmentFile=/etc/rune-update.conf
+UMask=0077
+ExecStartPre=/bin/sh -ec 'if ! test -s relay.key || ! test -s relay.crt; then /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj /CN=rune-update -keyout relay.key -out relay.crt; fi'
+ExecStart=/usr/bin/env node /opt/rune-update/server.mjs
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

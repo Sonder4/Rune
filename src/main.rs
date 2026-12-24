@@ -23,6 +23,7 @@ mod tray;
 mod gateway;
 mod pwsh;
 mod sysproxy;
+mod update_relay;
 
 const APP_NAME: &str = "Rune";
 const DEFAULT_UI_PORT: u16 = 8765;
@@ -202,8 +203,8 @@ Commands:
   chatgpt status
       Show the installed ChatGPT desktop app and the latest published version.
   chatgpt install | chatgpt update
-      Install ChatGPT, or update it to the latest version. The download uses the
-      Rune route when a key is activated.
+      Install ChatGPT, or update it to the latest version. Try Microsoft Store,
+      then the official MSIX directly, then the authenticated direct VPS relay.
   powershell status
       Show the PowerShell that Rune runs its scripts in.
   powershell install | powershell update
@@ -530,7 +531,7 @@ fn latest_release(repo: &str) -> Result<ReleaseInfo, String> {
     }
     let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let script = String::from(
-        "$ErrorActionPreference='Stop'; $release=Invoke-RestMethod -Headers @{'User-Agent'='Rune'} -Uri '",
+        "$ErrorActionPreference='Stop'; $release=Invoke-RestMethod -TimeoutSec 30 -Headers @{'User-Agent'='Rune'} -Uri '",
     ) + &api_url
         + "'; $asset=$release.assets | Where-Object { $_.name -eq 'rune-windows-x64.zip' } | Select-Object -First 1; if ($asset) { [Console]::WriteLine($release.tag_name + '|' + $asset.browser_download_url) } else { [Console]::WriteLine($release.tag_name + '|') }";
     let output = pwsh::command()
@@ -687,7 +688,10 @@ fn chatgpt_command(args: &[String]) -> Result<(), String> {
                 None => println!("Installed: no"),
             }
             match chatgpt::latest() {
-                Ok(release) => println!("Latest: {}\n    {}", release.version, release.url),
+                Ok(release) => println!(
+                    "WinGet catalogue: {}\n    Store: {}\n    MSIX fallback: {}",
+                    release.version, chatgpt::store_url(), release.url
+                ),
                 Err(error) => println!("Latest: unknown ({error})"),
             }
             Ok(())
@@ -753,32 +757,55 @@ fn ensure_latest_chatgpt(
     if !cfg!(windows) {
         return Err(String::from("ChatGPT installs are available on Windows"));
     }
-    report("正在检查 ChatGPT 的最新版本…", None);
-    let current = chatgpt::installed();
-    let release = chatgpt::latest()?;
-    if let Some(app) = &current {
-        if chatgpt::compare_versions(&app.version, &release.version) != std::cmp::Ordering::Less {
-            return Ok(format!("ChatGPT 已经是最新版本（{}）。", app.version));
-        }
-        if chatgpt_running() {
-            return Err(String::from(
-                "ChatGPT 正在运行。请先完全退出它（也看看右下角的托盘），再更新。",
-            ));
+    if chatgpt_running() {
+        return Err(String::from("ChatGPT 正在运行。请先完全退出它（也看看右下角的托盘），再更新。"));
+    }
+    let current = chatgpt::installed().map(|app| app.version);
+    let before = current.as_deref();
+    report("正在通过 Microsoft Store 下载并安装 ChatGPT…", None);
+    let store = chatgpt::run_store(before.is_some());
+    // Store can finish even if WinGet reports an error. Re-read the actual package.
+    let after = chatgpt::installed().map(|app| app.version);
+    let done = |version: &str| match before {
+        Some(old) if old == version => format!("ChatGPT 已经是最新版本（{version}）。"),
+        Some(_) => format!("ChatGPT 已更新到 {version}。"),
+        None => format!("ChatGPT {version} 已安装好。"),
+    };
+    report("正在核对 ChatGPT 版本…", None);
+    let release = chatgpt::latest();
+    if let Some(version) = after.as_deref() {
+        if chatgpt::reached_target(before, version, release.as_ref().ok()) {
+            return Ok(done(version));
         }
     }
-    let route = download_route(config, report);
-    let proxy = route.as_ref().map(|(_, gateway)| gateway.proxy_url());
-    let file = chatgpt::download(&release, proxy.as_deref(), &config_dir.join("downloads"), report)?;
-    drop(route);
-    report(&format!("正在安装 ChatGPT {}，需要一两分钟…", release.version), None);
+    let reason = store
+        .err()
+        .unwrap_or_else(|| String::from("商店未安装目标版本"));
+    let release = release.map_err(|error| {
+        format!("{reason}，无法核对备用安装包（{error}）。请在 Microsoft Store 中检查更新。")
+    })?;
+    if before.is_some_and(|old| !chatgpt::compare_versions(old, &release.version).is_lt()) {
+        return Err("无法确认当前 ChatGPT 的安装状态，请重新检查。".into());
+    }
+    if chatgpt_running() {
+        return Err(String::from("请先退出 ChatGPT，再更新。"));
+    }
+    report("商店未完成更新，正在直连 OpenAI 下载安装包…", None);
+    let file = chatgpt::download(&release, &config_dir.join("downloads"), report, |file| {
+        report("直连 OpenAI 失败，正在通过 CF 隧道验证密钥并获取直连地址…", None);
+        update_relay::download(config, &release, file, report)
+    })?;
+    if chatgpt_running() {
+        return Err(String::from("请先退出 ChatGPT，再更新。"));
+    }
+    report(&format!("正在校验并安装 ChatGPT {}…", release.version), None);
     chatgpt::install_package(&file, &release.sha256)?;
     let _ = fs::remove_file(&file);
     match chatgpt::installed() {
-        Some(app) if current.is_some() => Ok(format!("ChatGPT 已更新到 {}。", app.version)),
-        Some(app) => Ok(format!("ChatGPT {} 已安装好。", app.version)),
-        None => Err(String::from(
-            "安装命令完成了，但没有找到 ChatGPT。请在 Microsoft Store 里安装 OpenAI 发布的 ChatGPT。",
-        )),
+        Some(app) if chatgpt::reached_target(before, &app.version, Some(&release)) => {
+            Ok(done(&app.version))
+        }
+        _ => Err(format!("未检测到 ChatGPT {} 或更高版本。请在 Microsoft Store 中检查更新。", release.version)),
     }
 }
 
@@ -2941,13 +2968,14 @@ function showApp(app, home) {
   $('#app').hidden = !app.checked && !app.busy;
   let text, action = '';
   if (!app.installed) {
-    text = '这台电脑还没有安装 ChatGPT 桌面版。' + (home.activated ? '' : '建议先激活密钥，下载会走 Rune 线路。');
+    text = '这台电脑还没有安装 ChatGPT 桌面版。将优先从 Microsoft Store 安装。';
     action = '安装 ChatGPT';
   } else if (app.latest && newer(app.latest, app.installed)) {
     text = 'ChatGPT ' + app.installed + '，可以更新到 ' + app.latest + '。';
     action = '更新 ChatGPT';
   } else {
-    text = 'ChatGPT ' + app.installed + (app.latest ? '，已是最新版本。' : '');
+    text = 'ChatGPT ' + app.installed + (app.latest ? '，已是最新版本。' : '，暂时无法查询版本。');
+    if (!app.latest) action = '通过商店更新';
   }
   $('#app-text').textContent = text;
   $('#app-status').textContent = app.status || '';

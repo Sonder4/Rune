@@ -196,7 +196,7 @@ pub fn run(card: Option<PathBuf>) -> Result<(), String> {
         let shared = Arc::clone(&shared);
         move |action| match action.as_str() {
             ACTION_UPDATE => start_install(&shared),
-            ACTION_RECHECK => spawn_scan(&shared),
+            ACTION_STORE_UPDATE => start_install(&shared),
             ACTION_STORE => crate::open_browser(&chatgpt::store_url()),
             _ => {}
         }
@@ -536,7 +536,7 @@ fn show_from_tray(ui: &MainWindow, tray: &crate::tray::Tray, position: Option<sl
 }
 
 const ACTION_UPDATE: &str = "更新";
-const ACTION_RECHECK: &str = "重新检查";
+const ACTION_STORE_UPDATE: &str = "通过商店更新";
 const ACTION_STORE: &str = "去 Microsoft Store";
 const ACTION_RETRY: &str = "重试";
 const ACTION_INSTALL: &str = "安装";
@@ -600,7 +600,7 @@ fn render(ui: &MainWindow, shared: &Arc<Shared>) {
     } else if newer {
         ACTION_UPDATE
     } else if view.scanned && view.latest_failed {
-        ACTION_RECHECK
+        ACTION_STORE_UPDATE
     } else {
         ""
     };
@@ -1133,17 +1133,32 @@ fn spawn_running_watch(shared: &Arc<Shared>) {
     });
 }
 
+// Keep long-running tray sessions informed without interrupting ChatGPT.
+const UPDATE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const UPDATE_RETRY: Duration = Duration::from_secs(15 * 60);
+
 fn spawn_rune_update_check(shared: &Arc<Shared>) {
-    let config = shared.config();
-    if !cfg!(windows) || !config.auto_update {
+    if !cfg!(windows) || !shared.config().auto_update {
         return;
     }
-    let shared = Arc::clone(shared);
+    let weak = Arc::downgrade(shared);
     thread::spawn(move || {
-        if let Ok(release) = crate::latest_release(&config.github_repo) {
-            if crate::version_key(&release.tag) > crate::version_key(env!("CARGO_PKG_VERSION")) {
-                shared.view().rune_update = Some(release.tag);
+        while let Some(shared) = weak.upgrade() {
+            let config = shared.config();
+            if !config.auto_update {
+                return;
             }
+            let delay = match crate::latest_release(&config.github_repo) {
+                Ok(release) => {
+                    let newer = crate::version_key(&release.tag)
+                        > crate::version_key(env!("CARGO_PKG_VERSION"));
+                    shared.view().rune_update = newer.then_some(release.tag);
+                    UPDATE_INTERVAL
+                }
+                Err(_) => UPDATE_RETRY,
+            };
+            drop(shared);
+            thread::sleep(delay);
         }
     });
 }
@@ -1155,6 +1170,10 @@ fn start_rune_update(shared: &Arc<Shared>) {
     let shared = Arc::clone(shared);
     thread::spawn(move || {
         let result = crate::latest_release(&shared.config().github_repo).and_then(|release| {
+            if crate::version_key(&release.tag) <= crate::version_key(env!("CARGO_PKG_VERSION")) {
+                shared.view().rune_update = None;
+                return Err(String::from("当前没有可安装的新版 Rune。"));
+            }
             let source = crate::download_update_asset(&release.asset_url)?;
             crate::schedule_self_update(&source, &[])
         });

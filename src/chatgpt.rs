@@ -1,23 +1,20 @@
 //! Finds, installs and updates the official ChatGPT desktop app.
 //!
-//! The app is an MSIX package from OpenAI. Rune reads the installed package with
-//! Get-AppxPackage, and takes the latest version, its download URL and its SHA-256 from
-//! the public winget catalogue (`OpenAI.ChatGPT`). The package is downloaded with the
-//! system curl.exe, through Rune's local gateway when a route is available, checked
-//! against that SHA-256, and installed for the current user with Add-AppxPackage, which
-//! also verifies OpenAI's package signature. No administrator rights are needed.
+//! WinGet's msstore source handles installation and updates first. The community
+//! catalogue supplies a version hint and a SHA-256 for the fallback OpenAI MSIX.
+//! Both direct and relayed MSIX files go through the same hash and Appx checks.
 
 use std::cmp::Ordering;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// winget catalogue id of the ChatGPT desktop app (source `winget`, MSIX installer).
 pub const WINGET_ID: &str = "OpenAI.ChatGPT";
-/// Microsoft Store product id of the same app, used when winget is unavailable.
+/// Microsoft Store product id used for both WinGet and the manual Store link.
 pub const STORE_PRODUCT_ID: &str = "9PLM9XGG6VKS";
 
 /// Package names the app has shipped under. The current ChatGPT desktop app is the
@@ -110,26 +107,79 @@ foreach ($name in {names}) {{
     })
 }
 
+fn store_args(upgrade: bool) -> Vec<&'static str> {
+    let mut args = vec![
+        if upgrade { "upgrade" } else { "install" },
+        "--id", STORE_PRODUCT_ID, "--exact", "--source", "msstore",
+        "--no-proxy", "--silent", "--disable-interactivity",
+        "--accept-source-agreements", "--accept-package-agreements",
+    ];
+    if upgrade {
+        args.push("--include-unknown");
+    }
+    args
+}
+
+pub fn run_store(upgrade: bool) -> Result<(), String> {
+    winget(&store_args(upgrade), Duration::from_secs(600)).map(|_| ())
+}
+
+/// Bound both Store operations and catalogue checks. Drain stdout while polling
+/// so WinGet progress output cannot block the child on a full pipe.
+fn winget(args: &[&str], timeout: Duration) -> Result<String, String> {
+    let mut child = crate::background_command("winget")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| String::from("无法启动 winget（应用安装程序）"))?;
+    let mut stdout = child.stdout.take().unwrap();
+    let reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    });
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().map_err(|_| "无法读取 winget 状态")? {
+            if !status.success() {
+                return Err(format!("winget {} 失败（{status}）", args[0]));
+            }
+            return reader.join().map_err(|_| String::from("无法读取 winget 输出"));
+        }
+        if start.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("winget {} 超时", args[0]));
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+// Without a catalogue, only an observable install or upgrade confirms success.
+pub fn reached_target(before: Option<&str>, version: &str, target: Option<&Release>) -> bool {
+    if before.is_some_and(|old| compare_versions(version, old).is_lt()) {
+        return false;
+    }
+    match target {
+        Some(release) => !compare_versions(version, &release.version).is_lt(),
+        None => before.is_none_or(|old| compare_versions(version, old).is_gt()),
+    }
+}
+
 /// The latest release published in the winget catalogue.
 pub fn latest() -> Result<Release, String> {
     if !cfg!(windows) {
         return Err(String::from("ChatGPT installs are available on Windows"));
     }
-    let output = crate::background_command("winget")
-        .args([
-            "show",
-            "--id",
-            WINGET_ID,
-            "--exact",
-            "--source",
-            "winget",
-            "--accept-source-agreements",
-            "--disable-interactivity",
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("这台电脑没有 winget（应用安装程序）：{error}"))?;
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = winget(
+        &[
+            "show", "--id", WINGET_ID, "--exact", "--source", "winget",
+            "--accept-source-agreements", "--disable-interactivity",
+        ],
+        Duration::from_secs(25),
+    )?;
     parse_winget_show(&text).ok_or_else(|| {
         let detail = text
             .lines()
@@ -151,7 +201,7 @@ pub fn parse_winget_show(text: &str) -> Option<Release> {
         let url = line[start..].split_whitespace().next()?;
         url.to_ascii_lowercase().ends_with(".msix").then(|| url.to_string())
     })?;
-    if !trusted_url(&url) {
+    if !trusted_url(&url) || url.contains(['"', '\\']) || url.chars().any(char::is_control) {
         return None;
     }
     let sha256 = text.lines().find_map(|line| {
@@ -210,6 +260,9 @@ pub fn compare_versions(left: &str, right: &str) -> Ordering {
 }
 
 fn curl_executable() -> PathBuf {
+    if cfg!(all(test, not(windows))) {
+        return PathBuf::from("curl");
+    }
     std::env::var_os("SystemRoot")
         .map(|root| PathBuf::from(root).join("System32").join("curl.exe"))
         .filter(|path| path.is_file())
@@ -242,19 +295,59 @@ fn content_length(url: &str, proxy: Option<&str>) -> Option<u64> {
         .last()
 }
 
-/// Downloads the release into `directory`, resuming an earlier partial download.
+/// Keep the same partial file across origins. The relay is opened lazily.
 pub fn download(
     release: &Release,
-    proxy: Option<&str>,
     directory: &Path,
-    report: &dyn Fn(&str, Option<f32>),
+    report: crate::Progress,
+    relay: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<PathBuf, String> {
     fs::create_dir_all(directory).map_err(|error| format!("create download folder: {error}"))?;
     let file = directory.join(format!("ChatGPT-{}-x64.msix", release.version));
     if !file.is_file() {
-        download_file(&release.url, proxy, &file, &format!("ChatGPT {}", release.version), report)?;
+        let config = format!("url = \"{}\"\nlocation\n", release.url);
+        if download_msix(&config, &file, "ChatGPT（OpenAI 直连）", report).is_err() {
+            relay(&file)?;
+        }
     }
     Ok(file)
+}
+
+/// Pass the URL and any short-lived credentials over stdin. No curlrc, proxy,
+/// HTTP downgrade, or curl diagnostics containing the relay address.
+pub(crate) fn download_msix(
+    config: &str,
+    file: &Path,
+    label: &str,
+    report: crate::Progress,
+) -> Result<(), String> {
+    let partial = file.with_extension("msix.part");
+    let mut child = crate::background_command(curl_executable())
+        .args(["--disable", "--globoff", "--noproxy", "*", "--proto", "=https", "--silent", "--fail"])
+        .args(["--connect-timeout", "10", "--speed-limit", "51200", "--speed-time", "20"])
+        .args(["--max-time", "900", "--continue-at", "-", "--output"])
+        .arg(&partial)
+        .args(["--write-out", "%{http_code}", "--config", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| String::from("无法启动 curl.exe"))?;
+    if child.stdin.take().unwrap().write_all(config.as_bytes()).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(String::from("无法启动下载"));
+    }
+    let status = monitor(&mut child, &partial, None, label, report)?;
+    let output = child.wait_with_output().map_err(|_| "读取下载结果失败")?;
+    if output.stdout == b"416" || status.code() == Some(33) {
+        // A stale range must not wedge all future downloads of this version.
+        let _ = fs::remove_file(&partial);
+    }
+    if !status.success() || !matches!(output.stdout.as_slice(), b"200" | b"206") {
+        return Err(format!("{label} 下载失败。重试将继续下载。"));
+    }
+    fs::rename(&partial, file).map_err(|error| format!("finish download: {error}"))
 }
 
 /// Downloads `url` to `file` with curl.exe, through `proxy` when given. The transfer
@@ -271,7 +364,6 @@ pub(crate) fn download_file(
     partial.push(".part");
     let partial = PathBuf::from(partial);
     let total = content_length(url, proxy);
-    let megabytes = |bytes: u64| bytes / (1024 * 1024);
     let mut last_error = String::new();
     // A long transfer through a tunnel can slow to a trickle without failing. curl gives
     // up on a stalled connection, and the next attempt resumes on a fresh connection.
@@ -285,29 +377,7 @@ pub(crate) fn download_file(
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|error| format!("start curl.exe: {error}"))?;
-        let status = loop {
-            if let Some(status) = child
-                .try_wait()
-                .map_err(|error| format!("wait for curl.exe: {error}"))?
-            {
-                break status;
-            }
-            let done = fs::metadata(&partial).map(|meta| meta.len()).unwrap_or(0);
-            let (progress, fraction) = match total {
-                Some(total) if total > 0 => (
-                    format!(
-                        "{} / {} MB（{}%）",
-                        megabytes(done),
-                        megabytes(total),
-                        done * 100 / total
-                    ),
-                    Some(done as f32 / total as f32),
-                ),
-                _ => (format!("{} MB", megabytes(done)), None),
-            };
-            report(&format!("正在下载 {label}：{progress}"), fraction);
-            thread::sleep(Duration::from_secs(1));
-        };
+        let status = monitor(&mut child, &partial, total, label, report)?;
         if status.success() {
             return fs::rename(&partial, file).map_err(|error| format!("finish download: {error}"));
         }
@@ -327,6 +397,39 @@ pub(crate) fn download_file(
         "下载 {label} 失败（{}）。再试一次会接着下载。",
         last_error.trim().lines().last().unwrap_or("curl.exe failed")
     ))
+}
+
+fn monitor(
+    child: &mut std::process::Child,
+    partial: &Path,
+    total: Option<u64>,
+    label: &str,
+    report: crate::Progress,
+) -> Result<std::process::ExitStatus, String> {
+    let megabytes = |bytes: u64| bytes / (1024 * 1024);
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|error| format!("wait for curl.exe: {error}"))?
+        {
+            return Ok(status);
+        }
+        let done = fs::metadata(partial).map(|meta| meta.len()).unwrap_or(0);
+        let (progress, fraction) = match total {
+            Some(total) if total > 0 => (
+                format!(
+                    "{} / {} MB（{}%）",
+                    megabytes(done),
+                    megabytes(total),
+                    done * 100 / total
+                ),
+                Some(done as f32 / total as f32),
+            ),
+            _ => (format!("{} MB", megabytes(done)), None),
+        };
+        report(&format!("正在下载 {label}：{progress}"), fraction);
+        thread::sleep(Duration::from_secs(1));
+    }
 }
 
 const DOWNLOAD_ATTEMPTS: u32 = 5;
@@ -386,6 +489,47 @@ mod tests {
     }
 
     const WINGET_ZH: &str = "已找到 ChatGPT [OpenAI.ChatGPT]\r\n版本: 26.1215.2850.0\r\n发布者: OpenAI\r\n安装程序:\r\n  安装程序类型： msix\r\n  安装程序 URL： https://persistent.oaistatic.com/codex-app-prod/releases/26.1215.2850.0/ChatGPT-x64.msix\r\n  安装程序 SHA256： c784cd8f3c195f21e593a54f6b918727a4b257af7b148655e08d5ada595d0bf4\r\n";
+
+    #[test]
+    fn only_requests_a_relay_after_direct_transfer_failure() {
+        let mut release = parse_winget_show(WINGET_ZH).unwrap();
+        let directory = std::env::temp_dir().join(format!("rune-download-{}", std::process::id()));
+        // curl rejects HTTP locally due to --proto =https.
+        release.url = "http://127.0.0.1/blocked".into();
+        let file = download(&release, &directory, &|_, _| {}, |file| {
+            fs::write(file, b"fixture").map_err(|e| e.to_string())
+        }).unwrap();
+        let cached = download(&release, &directory, &|_, _| {}, |_| panic!("unexpected relay"));
+        assert_eq!(cached.unwrap(), file);
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn store_is_scoped_to_chatgpt_and_bypasses_proxies() {
+        for upgrade in [false, true] {
+            let args = store_args(upgrade);
+            assert_eq!(args[0], if upgrade { "upgrade" } else { "install" });
+            assert!(args.windows(2).any(|p| p == ["--source", "msstore"]));
+            assert!(args.windows(2).any(|p| p == ["--id", "9PLM9XGG6VKS"]));
+            assert!(args.contains(&"--no-proxy"));
+            assert!(args.contains(&"--exact"));
+            assert_eq!(args.contains(&"--include-unknown"), upgrade);
+        }
+    }
+
+    #[test]
+    fn confirms_real_store_install_or_update_even_without_catalogue() {
+        let release = parse_winget_show(WINGET_ZH).unwrap();
+        let target = Some(&release);
+        assert!(reached_target(None, "26.1", None));
+        assert!(reached_target(Some("26.1"), "26.2", None));
+        assert!(!reached_target(Some("26.1"), "26.1", None));
+        assert!(!reached_target(Some("26.1"), "26.2", target));
+        assert!(!reached_target(Some("28"), "27", target));
+        assert!(reached_target(Some("26.1"), &release.version, target));
+        assert!(reached_target(Some("27"), "27", target));
+    }
 
     #[test]
     fn reads_localised_winget_output() {

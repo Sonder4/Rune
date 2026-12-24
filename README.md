@@ -56,6 +56,12 @@ rune.exe card render CARD.runecard --out card.png
 
 `card info` never prints the key.
 
+## ChatGPT installs and updates
+
+The desktop UI, web panel and `rune.exe chatgpt update` use WinGet's Microsoft Store source first ([ChatGPT, 9PLM9XGG6VKS](https://apps.microsoft.com/detail/9plm9xgg6vks)). Rune checks the installed version after the command. Background version checks still use the WinGet community catalogue. If Store cannot deliver the target version, Rune tries the official OpenAI MSIX directly, then the optional [VPS download service](relay/README.md).
+
+Only the last step uses the activated Cloudflare route, to authenticate and request a one-use ticket, server address and TLS public key pin. The MSIX travels over a separate direct HTTPS connection. Both fallback paths require a matching catalogue SHA-256 and Windows package verification. Chrome, PowerShell, Rune self-updates and ChatGPT sign-in keep their existing routes.
+
 ## Browser sign-in
 
 The ChatGPT app opens its sign-in page in the default browser, which does not see the app's proxy settings. While ChatGPT runs from Rune, Rune sets the current user's automatic proxy configuration (PAC) URL to its local gateway. The PAC script sends only ChatGPT, OpenAI and sign-in provider sites through the route; every other site goes where it went before, including a manual system proxy. The previous value is saved first and restored when ChatGPT exits, or on Rune's next start if it was closed early. If the browser already uses another PAC script, Rune leaves it alone and says so.
@@ -66,7 +72,7 @@ The public Rune download site is available at [rune.ing](https://rune.ing). Its 
 
 ## Build
 
-The project has no third-party Rust dependencies.
+The Windows release uses the MSVC Rust toolchain and the Windows SDK.
 
 ~~~text
 cargo build --release
@@ -105,6 +111,8 @@ SSH dynamic forwarding starts and stops with the ChatGPT instance.
 ~~~text
 rune.exe proxy add --id vps-ssh --name "SSH VPS" --kind ssh-socks5 --ssh-target user@example.com --local-port 10808 --identity-file C:\Users\me\.ssh\id_ed25519
 ~~~
+
+With `auto_update=true` (the default), the native Windows window checks GitHub Releases on startup and every six hours, retrying after 15 minutes on failure. When Rune is idle, click the update button to install the new version and restart. The legacy v0.1.3 control panel checks and applies available updates at startup. Fully exit and reopen it to trigger a check.
 
 Check for a newer GitHub Release or apply it on Windows.
 
