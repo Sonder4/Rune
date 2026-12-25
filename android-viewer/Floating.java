@@ -37,7 +37,7 @@ public class Floating extends Service {
           new Intent(this, Floating.class).setAction("close"), PendingIntent.FLAG_IMMUTABLE);
       startForeground(1,
           new Notification.Builder(this, "float")
-              .setSmallIcon(R.drawable.icon)
+              .setSmallIcon(R.drawable.notification)
               .setContentTitle("Rune 闪卡正在悬浮")
               .setContentText("轻触翻转，双指缩放")
               .setContentIntent(back)
@@ -145,9 +145,9 @@ public class Floating extends Service {
     protected void dispatchDraw(Canvas c) {
       super.dispatchDraw(c);
       float cx = getWidth() / 2f, bar = getHeight() - 16 * d;
-      p.setColor(0xba1b1829);
+      p.setColor(0xc8111111);
       c.drawCircle(cx, bar, 10 * d, p);
-      p.setColor(0xfff9ecdc);
+      p.setColor(0xffffffff);
       p.setStrokeWidth(1.35f * d);
       p.setStrokeCap(Paint.Cap.ROUND);
       float r = 3.15f * d;

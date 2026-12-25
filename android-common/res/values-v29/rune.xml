@@ -1,0 +1,6 @@
+<resources>
+    <style name="Rune" parent="RuneBase">
+        <item name="android:forceDarkAllowed">false</item>
+        <item name="android:enforceNavigationBarContrast">false</item>
+    </style>
+</resources>

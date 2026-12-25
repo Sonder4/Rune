@@ -5,133 +5,44 @@ import android.graphics.*
 import android.view.View
 import kotlin.math.*
 
-const val night = 0xff12101f.toInt()
-const val panel = 0xff211e33.toInt()
-const val raised = 0xff302a48.toInt()
-const val lilac = 0xffceb9ff.toInt()
-const val gold = 0xffffdca1.toInt()
-const val white = 0xfffbf7ff.toInt()
-const val muted = 0xffb7aecb.toInt()
-const val danger = 0xffffa79f.toInt()
-const val mint = 0xff85e2ca.toInt()
+const val ink = 0xff1a1a1a.toInt()
+const val muted = 0xff6b6b6b.toInt()
+const val lineColor = 0xffe8e8e8.toInt()
+const val track = 0xffefefef.toInt()
+const val panel = 0xfff7f7f7.toInt()
+const val primaryInk = 0xff111111.toInt()
 
-class Emblem(context: Context, val compact: Boolean = false) : View(context) {
-    override fun onDraw(c: Canvas) {
-        val s = minOf(width / 350f, height / 248f)
-        c.translate(width / 2f, height / 2f)
-        c.scale(s, s)
-        val p = Paint(Paint.ANTI_ALIAS_FLAG)
-        fun circle(r: Float, color: Int, stroke: Float = 0f) {
-            p.style = if (stroke > 0) Paint.Style.STROKE else Paint.Style.FILL
-            p.strokeWidth = stroke
-            p.color = color
-            c.drawCircle(0f, 0f, r, p)
+// The desktop viewer's corner marks around a simple line icon.
+class Emblem(context: Context, private val symbol: String) : View(context) {
+    private val icon = Glyph(context, symbol, ink)
+    private val paint =
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xffbcbcbc.toInt()
+            style = Paint.Style.STROKE
+            strokeWidth = 1.4f
         }
-        fun star(x: Float, y: Float, r: Float) {
-            p.style = Paint.Style.FILL
-            p.color = gold
-            c.drawPath(
+
+    override fun onDraw(canvas: Canvas) {
+        val scale = minOf(width / 124f, height / 138f)
+        canvas.save()
+        canvas.translate(width / 2f, height / 2f)
+        canvas.scale(scale, scale)
+        repeat(4) {
+            canvas.drawPath(
                 Path().apply {
-                    moveTo(x, y - r)
-                    quadTo(x, y, x + r * .68f, y)
-                    quadTo(x, y, x, y + r)
-                    quadTo(x, y, x - r * .68f, y)
-                    quadTo(x, y, x, y - r)
+                    moveTo(-43f, -29f)
+                    lineTo(-43f, -37f)
+                    quadTo(-43f, -43f, -37f, -43f)
+                    lineTo(-29f, -43f)
                 },
-                p,
+                paint,
             )
+            canvas.rotate(90f)
         }
-        p.shader = RadialGradient(0f, 0f, 166f, 0x966b44ce.toInt(), 0, Shader.TileMode.CLAMP)
-        c.drawCircle(0f, 0f, 166f, p)
-        p.shader = null
-        val rand = java.util.Random(712)
-        repeat(70) {
-            p.color = 0x70fff6e3
-            c.drawCircle(
-                rand.nextFloat() * 340 - 170,
-                rand.nextFloat() * 210 - 105,
-                rand.nextFloat() * 1.1f + .24f,
-                p,
-            )
-        }
-        circle(105f, 0x48c4afff, 1f)
-        circle(91f, 0x66c4afff, .7f)
-        c.save()
-        c.rotate(-24f)
-        p.color = 0x88ffd8a9.toInt()
-        c.drawOval(-153f, -47f, 153f, 47f, p)
-        c.restore()
-        repeat(60) {
-            c.rotate(6f)
-            p.color = if (it % 5 == 0) gold else 0x70c3afff
-            c.drawLine(0f, -85f, 0f, if (it % 5 == 0) -77f else -82f, p)
-        }
-        p.shader =
-            LinearGradient(
-                -65f,
-                -65f,
-                50f,
-                50f,
-                intArrayOf(white, lilac, 0xff7154bc.toInt(), gold),
-                null,
-                Shader.TileMode.CLAMP,
-            )
-        circle(70f, white)
-        p.shader = null
-        circle(66f, night)
-        p.shader =
-            LinearGradient(
-                -35f,
-                -68f,
-                38f,
-                68f,
-                0xff665295.toInt(),
-                0xff211633.toInt(),
-                Shader.TileMode.CLAMP,
-            )
-        circle(62f, white)
-        p.shader = null
-        circle(55f, 0x88dbc3ff.toInt(), .8f)
-        p.style = Paint.Style.STROKE
-        p.color = gold
-        p.strokeWidth = 1.35f
-        c.drawPath(
-            Path().apply {
-                moveTo(0f, -49f)
-                lineTo(39f, 0f)
-                lineTo(0f, 49f)
-                lineTo(-39f, 0f)
-                close()
-            },
-            p,
-        )
-        p.style = Paint.Style.FILL
-        p.shader =
-            LinearGradient(
-                0f,
-                -27f,
-                0f,
-                25f,
-                0xfffff6d9.toInt(),
-                0xffefb976.toInt(),
-                Shader.TileMode.CLAMP,
-            )
-        c.drawCircle(0f, -9f, 12f, p)
-        c.drawPath(
-            Path().apply {
-                moveTo(0f, -18f)
-                lineTo(9f, 23f)
-                lineTo(-9f, 23f)
-                close()
-            },
-            p,
-        )
-        p.shader = null
-        star(-97f, 30f, 14f)
-        star(109f, -81f, 18f)
-        star(128f, -57f, 6f)
-        star(-63f, -85f, 7f)
-        star(53f, 91f, 7f)
+        icon.layout(0, 0, 44, 44)
+        canvas.translate(-22f, -22f)
+        icon.draw(canvas)
+        canvas.restore()
     }
 }
 
@@ -205,7 +116,7 @@ class Glyph(ctx: Context, val type: String, var tint: Int) : View(ctx) {
                 )
             }
             "ring" -> {
-                p.color = raised
+                p.color = track
                 c.drawCircle(12f, 12f, 10f, p)
                 p.color = tint
                 c.drawArc(2f, 2f, 22f, 22f, -90f, part * 360, false, p)

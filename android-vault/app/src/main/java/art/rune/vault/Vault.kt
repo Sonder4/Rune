@@ -185,7 +185,7 @@ class Vault : Activity() {
 
     private fun dp(i: Int) = (i * resources.displayMetrics.density + .5f).toInt()
 
-    private fun bg(color: Int, r: Int = 20, stroke: Int = 0) =
+    private fun bg(color: Int, r: Int = 6, stroke: Int = 0) =
         GradientDrawable().apply {
             setColor(color)
             cornerRadius = dp(r).toFloat()
@@ -216,7 +216,7 @@ class Vault : Activity() {
     private fun txt(
         s: String,
         size: Int = 15,
-        color: Int = white,
+        color: Int = ink,
         bold: Boolean = false,
         center: Boolean = false,
     ) =
@@ -229,20 +229,15 @@ class Vault : Activity() {
             includeFontPadding = false
         }
 
-    private fun action(s: String, primary: Boolean = false, color: Int = white, click: () -> Unit) =
-        txt(s, 15, if (primary) night else color, true, true).apply {
-            background =
-                if (primary)
-                    GradientDrawable(
-                            GradientDrawable.Orientation.LEFT_RIGHT,
-                            intArrayOf(0xffffe8b6.toInt(), 0xffffcb91.toInt()),
-                        )
-                        .apply { cornerRadius = dp(18).toFloat() }
-                else bg(raised, 17)
+    private fun action(s: String, primary: Boolean = false, color: Int = ink, click: () -> Unit) =
+        txt(s, 15, if (primary) Color.WHITE else color, true, true).apply {
+            setBackgroundResource(
+                if (primary) R.drawable.rune_primary else R.drawable.rune_secondary
+            )
             setOnClickListener { click() }
         }
 
-    private fun icon(name: String, label: String, tint: Int = white, click: () -> Unit): View =
+    private fun icon(name: String, label: String, tint: Int = ink, click: () -> Unit): View =
         FrameLayout(this).apply {
             contentDescription = label
             addView(
@@ -266,10 +261,14 @@ class Vault : Activity() {
                 setSingleLine()
                 setText(initial)
                 hint = placeholder
-                setTextColor(white)
-                setHintTextColor(0xff978faa.toInt())
+                setTextColor(ink)
+                setHintTextColor(0xff858585.toInt())
                 textSize = 16f
-                background = bg(panel, 16, 0xff3b3450.toInt())
+                background =
+                    android.graphics.drawable.StateListDrawable().apply {
+                        addState(intArrayOf(android.R.attr.state_focused), bg(Color.WHITE, 6, ink))
+                        addState(intArrayOf(), bg(Color.WHITE, 6, 0xffd0d0d0.toInt()))
+                    }
                 inputType =
                     InputType.TYPE_CLASS_TEXT or
                         (if (pw) InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -298,11 +297,7 @@ class Vault : Activity() {
                 .hideSoftInputFromWindow(it.windowToken, 0)
         }
         val root = FrameLayout(this)
-        root.background =
-            GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                intArrayOf(0xff211934.toInt(), night, 0xff100f1c.toInt()),
-            )
+        root.setBackgroundColor(Color.WHITE)
         root.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
         root.filterTouchesWhenObscured = true
         root.setOnApplyWindowInsetsListener { v, i ->
@@ -316,41 +311,75 @@ class Vault : Activity() {
         }
         shell = box()
         root.addView(shell, -1, -1)
-        val bar = shell.put(box(true), 64)
-        bar.setPadding(dp(15), 0, dp(15), 0)
-        if (onBack != null) bar.put(icon("back", "返回") { back() }, 44, 42)
-        else bar.put(txt("✦", 26, gold, true, true), 44, 36)
-        bar.put(txt(title, 20, white, true), 44, 0, weight = 1f, start = 5)
+        val bar = shell.put(box(true), 66)
+        bar.setPadding(dp(22), 0, dp(22), 0)
+        if (onBack != null) bar.put(icon("back", "返回") { back() }, 44, 36)
+        else
+            bar.put(
+                ImageView(this).apply {
+                    setImageResource(R.drawable.rune_dog)
+                    outlineProvider =
+                        object : ViewOutlineProvider() {
+                            override fun getOutline(v: View, out: android.graphics.Outline) {
+                                out.setRoundRect(0, 0, v.width, v.height, dp(7).toFloat())
+                            }
+                        }
+                    clipToOutline = true
+                },
+                31,
+                31,
+            )
+        bar.put(
+            txt(title, 19, ink, true).apply {
+                setSingleLine()
+                ellipsize = TextUtils.TruncateAt.END
+            },
+            44,
+            0,
+            weight = 1f,
+            start = 10,
+        )
         if (nav) {
-            bar.put(icon("lock", "立即锁定", lilac) { lock() }, 44, 44)
+            bar.put(icon("lock", "立即锁定", ink) { lock() }, 44, 44)
             if (tab != 2)
                 bar.put(
-                    icon("plus", "添加账户", night) { if (tab == 1) addCode() else editor() }
-                        .apply { background = bg(gold, 20) },
+                    icon("plus", "添加账户", Color.WHITE) { if (tab == 1) addCode() else editor() }
+                        .apply { background = bg(primaryInk, 6) },
                     40,
                     40,
                     start = 6,
                 )
         } else if (onBack == null)
-            bar.put(
-                txt(if (BuildConfig.DEBUG) "QA" else "本机加密", 12, lilac, true, true).apply {
-                    background = bg(raised, 15)
-                },
-                29,
-                78,
-            )
+            bar.put(txt(if (BuildConfig.DEBUG) "测试版" else "本机加密", 12, muted, false, true), 29, 78)
+        shell.put(View(this).apply { setBackgroundColor(lineColor) }, 1)
         val scroll =
-            shell.put(ScrollView(this).apply { isVerticalScrollBarEnabled = false }, 0, weight = 1f)
+            shell.put(
+                ScrollView(this).apply {
+                    isVerticalScrollBarEnabled = false
+                    defaultFocusHighlightEnabled = false
+                },
+                0,
+                weight = 1f,
+            )
         body = box().apply { setPadding(dp(22), dp(6), dp(22), dp(26)) }
         scroll.addView(body, -1, -2)
         if (nav) {
-            val strip = shell.put(box(true).apply { background = bg(0xff1d192c.toInt(), 24) }, 74)
+            shell.put(View(this).apply { setBackgroundColor(lineColor) }, 1)
+            val strip = shell.put(box(true), 70)
             listOf("保险库", "验证码", "设置").forEachIndexed { i, name ->
-                val tint = if (tab == i) gold else muted
+                val tint = if (tab == i) primaryInk else muted
                 val item = strip.put(box(), 56, 0, weight = 1f)
                 item.gravity = Gravity.CENTER
                 item.put(Glyph(this, listOf("vault", "clock", "settings")[i], tint), 23, 23)
-                item.put(txt(name, 12, tint, true, true), 18, t = 5)
+                item.put(txt(name, 12, tint, tab == i, true), 18, t = 5)
+                item.put(
+                    View(this).apply {
+                        setBackgroundColor(if (tab == i) primaryInk else Color.TRANSPARENT)
+                    },
+                    2,
+                    22,
+                    t = 5,
+                )
                 item.setOnClickListener {
                     tab = i
                     fav = false
@@ -363,12 +392,12 @@ class Vault : Activity() {
         shade =
             box().apply {
                 gravity = Gravity.CENTER
-                setBackgroundColor(0xea141123.toInt())
+                setBackgroundColor(0xf5ffffff.toInt())
                 isClickable = true
                 visibility = View.GONE
             }
         shade.put(ProgressBar(this), 42, 42)
-        status = shade.put(txt("正在处理", 15, white, true, true), 36, t = 14)
+        status = shade.put(txt("正在处理", 15, ink, true, true), 36, t = 14)
         root.addView(shade, -1, -1)
         setContentView(root)
         return body
@@ -380,7 +409,7 @@ class Vault : Activity() {
         val creating = !exists && file == null
         val col =
             page(
-                "Rune",
+                "Rune 保险库",
                 onBack =
                     if (file != null)
                         ({
@@ -390,12 +419,16 @@ class Vault : Activity() {
                     else null,
             )
         with(col) {
-            put(Emblem(this@Vault), if (creating) 211 else 229)
+            put(
+                Emblem(this@Vault, if (exists) "lock" else "vault"),
+                if (creating) 141 else 165,
+                t = 16,
+            )
             put(
                 txt(
                     if (creating) "创建你的保险库" else if (exists) "欢迎回来" else "恢复保险库",
-                    28,
-                    white,
+                    24,
+                    ink,
                     true,
                     true,
                 ),
@@ -458,10 +491,10 @@ class Vault : Activity() {
                 go.performClick()
                 true
             }
-            if (creating) put(action("从 KDBX 备份恢复", false, lilac) { choose(IMPORT) }, 52, t = 11)
+            if (creating) put(action("从 KDBX 备份恢复", false, ink) { choose(IMPORT) }, 52, t = 11)
             if (exists && bio.available())
                 put(
-                    action("使用生物识别解锁", false, lilac) {
+                    action("使用生物识别解锁", false, ink) {
                         bio.start(null, { toast("请改用主密码解锁") }) { it?.let(::unlock) }
                     },
                     52,
@@ -481,31 +514,11 @@ class Vault : Activity() {
             db.rows()
                 .filter { !otp || it.entry.value("otp").isNotBlank() }
                 .sortedByDescending { it.entry.favorite }
-        val col = page(if (otp) "动态验证码" else "Rune", true)
+        val col = page(if (otp) "动态验证码" else "Rune 保险库", true)
         with(col) {
-            val hero = put(box(true), 123, t = 6)
-            hero.background =
-                GradientDrawable(
-                        GradientDrawable.Orientation.TL_BR,
-                        intArrayOf(0xff523c79.toInt(), 0xff2e254c.toInt(), 0xff33284d.toInt()),
-                    )
-                    .apply { cornerRadius = dp(26).toFloat() }
-            hero.setPadding(dp(20), 0, dp(6), 0)
-            val summary = hero.put(box(), -2, 0, weight = 1f)
-            summary.put(
-                txt(if (otp) "AUTHENTICATOR" else "PRIVATE  VAULT", 11, lilac, true).apply {
-                    letterSpacing = .15f
-                }
-            )
-            summary.put(
-                txt("${all.size}  个" + if (otp) "验证码" else "账户", 24, white, true),
-                38,
-                t = 7,
-            )
-            summary.put(txt(if (otp) "轻触数字复制" else "仅保存在此设备", 13, muted), 21, t = 4)
-            hero.put(Emblem(this@Vault, true), 112, 141)
             if (all.isEmpty()) {
-                put(txt(if (otp) "添加第一个验证码" else "把常用账户放在这里", 20, white, true, true), 40, t = 50)
+                put(Emblem(this@Vault, if (otp) "clock" else "vault"), 157, t = 42)
+                put(txt(if (otp) "添加第一个验证码" else "把常用账户放在这里", 20, ink, true, true), 40, t = 4)
                 put(
                     txt(
                         if (otp) "扫描二维码，或输入服务提供的密钥" else "添加登录信息，也可以单独保存验证码",
@@ -522,9 +535,12 @@ class Vault : Activity() {
                     54,
                     t = 25,
                 )
-                if (!otp) put(action("生成随机密码", false, lilac) { generator(null) }, 52, t = 11)
+                if (!otp) put(action("生成随机密码", false, ink) { generator(null) }, 52, t = 11)
                 return
             }
+            val heading = put(box(true), 40, t = 10)
+            heading.put(txt(if (otp) "轻触数字复制" else "全部账户", 14, muted), -2, 0, weight = 1f)
+            heading.put(txt("${all.size} 项", 13, muted), w = -2)
             val search = input("", "搜索名称、账号或分组", initial = query)
             val strip = box(true)
             put(
@@ -537,9 +553,9 @@ class Vault : Activity() {
             )
             fun chip(s: String, selected: Boolean, onTap: () -> Unit) {
                 strip.put(
-                    txt(s, 13, if (selected) night else muted, true, true).apply {
+                    txt(s, 13, if (selected) Color.WHITE else muted, true, true).apply {
                         setPadding(dp(15), 0, dp(15), 0)
-                        background = bg(if (selected) lilac else panel, 18)
+                        background = bg(if (selected) primaryInk else panel, 6)
                         setOnClickListener {
                             onTap()
                             home()
@@ -585,15 +601,14 @@ class Vault : Activity() {
                 if (visible.isEmpty()) list.put(txt("没有匹配的账户", 15, muted, center = true), 80)
                 visible.forEach { item ->
                     val en = item.entry
-                    val block = list.put(box(), t = 11)
-                    block.background = bg(panel, 21)
-                    block.setPadding(dp(16), dp(15), dp(12), dp(15))
+                    list.put(View(this@Vault).apply { setBackgroundColor(lineColor) }, 1, t = 6)
+                    val block = list.put(box())
+                    block.setPadding(0, dp(13), 0, dp(10))
                     val row = block.put(box(true))
-                    val tint =
-                        listOf(lilac, gold, mint, 0xfff1b3cd.toInt())[(en.title.hashCode() and 3)]
+                    val tint = ink
                     row.put(
                         txt(en.title.take(1).uppercase(), 20, tint, true, true).apply {
-                            background = bg((tint and 0xffffff) or 0x22000000, 15)
+                            background = bg(panel, 7, lineColor)
                         },
                         44,
                         44,
@@ -607,13 +622,13 @@ class Vault : Activity() {
                             },
                             24,
                         )
-                    brief(en.title, 16, white)
+                    brief(en.title, 16, ink)
                     brief(en.value("UserName").ifBlank { item.folder.name }, 13, muted)
                     row.put(
                         txt(
                                 if (en.favorite) "★" else "☆",
                                 22,
-                                if (en.favorite) gold else muted,
+                                if (en.favorite) primaryInk else muted,
                                 false,
                                 true,
                             )
@@ -653,7 +668,7 @@ class Vault : Activity() {
         val line = parent.put(box(true), 53, t = 9)
         val token =
             line.put(
-                txt("", 28, gold, true).apply {
+                txt("", 28, primaryInk, true).apply {
                     typeface = Typeface.MONOSPACE
                     letterSpacing = .04f
                 },
@@ -661,7 +676,7 @@ class Vault : Activity() {
                 0,
                 weight = 1f,
             )
-        val ring = line.put(Glyph(this, "ring", lilac), 24, 24)
+        val ring = line.put(Glyph(this, "ring", ink), 24, 24)
         val rem = line.put(txt("", 13, muted, true, true), 36, 44)
         val step =
             runCatching { Uri.parse(u).getQueryParameter("period")?.toLong() ?: 30L }
@@ -679,7 +694,7 @@ class Vault : Activity() {
             val left = step - t % step
             rem.text = "${left}s"
             ring.part = left.toFloat() / step
-            ring.tint = if (left <= 5) danger else lilac
+            ring.tint = if (left <= 5) muted else ink
             ring.invalidate()
         }
         line.setOnClickListener { Codes.token(u, System.currentTimeMillis() / 1000)?.let(::copy) }
@@ -691,7 +706,7 @@ class Vault : Activity() {
         val en = item.entry
         val col = page("账户详情", onBack = ::home)
         with(col) {
-            put(txt(en.title, 26, white, true), t = 10)
+            put(txt(en.title, 26, ink, true), t = 10)
             hint(item.folder.name, 6)
             fun field(k: String, label: String) {
                 val text = en.value(k)
@@ -709,7 +724,7 @@ class Vault : Activity() {
                 val v = row.put(txt(if (mask) "••••••••••" else text, 16), -2, 0, weight = 1f)
                 if (mask)
                     row.put(
-                        txt("显示", 13, lilac, true, true).apply {
+                        txt("显示", 13, ink, true, true).apply {
                             setOnClickListener {
                                 mask = !mask
                                 v.text = if (mask) "••••••••••" else en.value(k)
@@ -719,7 +734,7 @@ class Vault : Activity() {
                         44,
                         46,
                     )
-                row.put(icon("copy", "复制" + label, lilac) { copy(text) }, 44, 42)
+                row.put(icon("copy", "复制" + label, ink) { copy(text) }, 44, 42)
             }
             field("UserName", "用户名")
             field("Password", "密码")
@@ -731,14 +746,12 @@ class Vault : Activity() {
             field("Notes", "备注")
             put(action("编辑账户", true) { editor(item) }, 53, t = 24)
             put(
-                action("删除账户", false, danger) {
+                action("删除账户", false, ink) {
                     with(page("删除账户", onBack = { details(item) })) {
-                        put(txt("删除「${en.title}」？", 22, white, true), t = 20)
+                        put(txt("删除「${en.title}」？", 22, ink, true), t = 20)
                         hint("这将同时移除该条目的密码和验证码。请先确认已有其他登录或恢复方式。")
                         put(
-                            action("确认删除", false, danger) {
-                                save(book!!.withEntry(item, null, ""))
-                            },
+                            action("确认删除", false, ink) { save(book!!.withEntry(item, null, "")) },
                             54,
                             t = 25,
                         )
@@ -780,7 +793,7 @@ class Vault : Activity() {
                     initial = e.value("UserName").ifBlank { label.substringAfter(':') },
                 )
             val pw = input("密码", "仅保存验证码可留空", true, e.value("Password"))
-            put(action("生成随机密码", false, lilac) { generator(pw) }, 45, t = 9)
+            put(action("生成随机密码", false, ink) { generator(pw) }, 45, t = 9)
             val otp = input("动态验证码密钥", "Base32 或 otpauth://", true, uri.ifBlank { e.value("otp") })
             val group = input("分组", "个人", initial = item?.folder?.name ?: folder.ifBlank { "个人" })
             val url = input("网址", "https://", initial = e.value("URL"))
@@ -867,17 +880,17 @@ class Vault : Activity() {
             setContentView(previous)
         }
         with(page("密码生成器", onBack = ::returnToForm)) {
-            put(Emblem(this@Vault), 133)
+            put(Emblem(this@Vault, "lock"), 112)
             val value =
                 put(
-                    txt("", 21, gold, true, true).apply {
+                    txt("", 21, primaryInk, true, true).apply {
                         background = bg(panel)
                         typeface = Typeface.MONOSPACE
                         setPadding(dp(18), dp(18), dp(18), dp(18))
                     },
                     t = 8,
                 )
-            val length = put(txt("", 16, white, true), 35, t = 20)
+            val length = put(txt("", 16, ink, true), 35, t = 20)
             val range =
                 put(
                     SeekBar(this@Vault).apply {
@@ -891,7 +904,7 @@ class Vault : Activity() {
                     CheckBox(this@Vault).apply {
                         text = "包含特殊符号"
                         isChecked = true
-                        setTextColor(white)
+                        setTextColor(ink)
                     },
                     48,
                 )
@@ -910,7 +923,7 @@ class Vault : Activity() {
             )
             symbols.setOnCheckedChangeListener { _, _ -> roll() }
             roll()
-            put(action("重新生成", false, lilac) { roll() }, 52, t = 15)
+            put(action("重新生成", false, ink) { roll() }, 52, t = 15)
             put(
                 action(if (target == null) "复制密码" else "填入账户", true) {
                     if (target == null) copy(value.text.toString())
@@ -927,11 +940,11 @@ class Vault : Activity() {
 
     private fun settings() {
         with(page("设置", true)) {
-            put(Emblem(this@Vault), 140)
-            put(txt("安全与备份", 23, white, true), 40)
+            put(Emblem(this@Vault, "settings"), 112)
+            put(txt("安全与备份", 23, ink, true), 40)
             hint("离开应用立即锁定，闲置 2 分钟自动锁定。", 4)
             put(
-                action(if (bio.available()) "关闭生物识别" else "启用生物识别", false, lilac) {
+                action(if (bio.available()) "关闭生物识别" else "启用生物识别", false, ink) {
                     if (bio.available()) {
                         bio.disable()
                         settings()
@@ -944,8 +957,8 @@ class Vault : Activity() {
             put(action("导出加密备份  ·  KDBX", true) { choose(EXPORT) }, 54, t = 10)
             hint("请单独保存主密码。在新设备首次启动时选择恢复备份。修改主密码不会更改旧备份。")
             put(action("密码生成器") { generator(null) }, 52, t = 20)
-            put(action("立即锁定", false, lilac) { lock() }, 52, t = 10)
-            hint("Rune Vault  0.1.0   ·   本地离线", 20)
+            put(action("立即锁定", false, ink) { lock() }, 52, t = 10)
+            hint("Rune Vault  ${BuildConfig.VERSION_NAME}   ·   本地离线", 20)
         }
     }
 
@@ -988,8 +1001,8 @@ class Vault : Activity() {
 
     private fun addCode() {
         with(page("添加验证码", onBack = ::home)) {
-            put(Emblem(this@Vault), 160)
-            put(txt("绑定动态验证码", 22, white, true, true), 46)
+            put(Emblem(this@Vault, "scan"), 132)
+            put(txt("绑定动态验证码", 22, ink, true, true), 46)
             hint("请使用服务提供的 TOTP 二维码。密钥只保存在本机，不支持批量迁移码。")
             put(action("扫描二维码", true) { camera() }, 54, t = 20)
             put(action("从图片识别") { choose(PICK) }, 54, t = 10)
