@@ -1,0 +1,30 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="art.rune.cards">
+ <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+ <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+ <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+ <application android:label="Rune 闪卡" android:icon="@drawable/icon" android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar">
+ <service android:name=".Floating" android:exported="false" android:foregroundServiceType="specialUse">
+ <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="User-initiated interactive floating holographic card until dismissed"/>
+ </service>
+ <activity android:name=".Viewer" android:exported="true" android:launchMode="singleTask" android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden">
+ <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+ <intent-filter>
+ <action android:name="android.intent.action.VIEW"/><category android:name="android.intent.category.DEFAULT"/>
+ <data android:scheme="content"/><data android:scheme="file"/>
+ <data android:mimeType="application/x-runecard"/><data android:mimeType="application/octet-stream"/>
+ </intent-filter>
+ <intent-filter>
+ <action android:name="android.intent.action.VIEW"/><category android:name="android.intent.category.DEFAULT"/>
+ <data android:scheme="content"/><data android:scheme="file"/><data android:host="*"/>
+ <data android:pathSuffix=".runecard"/><data android:pathPattern=".*\\.runecard"/>
+ </intent-filter>
+ <intent-filter>
+ <action android:name="android.intent.action.VIEW"/><category android:name="android.intent.category.DEFAULT"/>
+ <data android:scheme="content"/><data android:scheme="file"/><data android:host="*"/>
+ <data android:pathSuffix=".runecard"/><data android:pathPattern=".*\\.runecard"/>
+ <data android:mimeType="*/*"/>
+ </intent-filter>
+ <intent-filter><action android:name="android.intent.action.SEND"/><category android:name="android.intent.category.DEFAULT"/>
+ <data android:mimeType="application/octet-stream"/><data android:mimeType="application/x-runecard"/></intent-filter>
+ </activity></application>
+</manifest>

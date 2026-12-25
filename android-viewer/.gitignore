@@ -1,0 +1,4 @@
+*.apk
+
+previews/
+benchmarks/*.txt
