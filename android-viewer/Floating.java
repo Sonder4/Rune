@@ -30,7 +30,7 @@ public class Floating extends Service {
     try {
       NotificationManager notifications = getSystemService(NotificationManager.class);
       notifications.createNotificationChannel(
-          new NotificationChannel("float", "悬浮闪卡", NotificationManager.IMPORTANCE_LOW));
+          new NotificationChannel("float", "悬浮 Card", NotificationManager.IMPORTANCE_LOW));
       PendingIntent back = PendingIntent.getActivity(
           this, 0, new Intent(this, Viewer.class), PendingIntent.FLAG_IMMUTABLE);
       PendingIntent close = PendingIntent.getService(this, 1,
@@ -38,7 +38,7 @@ public class Floating extends Service {
       startForeground(1,
           new Notification.Builder(this, "float")
               .setSmallIcon(R.drawable.notification)
-              .setContentTitle("Rune 闪卡正在悬浮")
+              .setContentTitle("RuneCard 正在悬浮")
               .setContentText("轻触翻转，双指缩放")
               .setContentIntent(back)
               .addAction(new Notification.Action.Builder(null, "收回", close).build())

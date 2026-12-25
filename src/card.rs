@@ -1,8 +1,7 @@
 //! Rune flash cards (`.runecard`).
 //!
 //! A flash card is a gift: card art in layers, the settings of its holographic scene and
-//! an access key. Rune opens the file, shows the card as a 3D foil card and redeems the
-//! key.
+//! an optional access key. Cards without a key are for viewing only.
 //!
 //! The renderer is a CPU port of the fragment shader of holo-card-3d
 //! (https://github.com/deepslit/holo-card-3d, MIT license): parallax layers, a ray-marched
@@ -45,26 +44,74 @@ pub fn is_card_path(value: &str) -> bool {
 // ---------------------------------------------------------------------------------------
 // File format
 
+const AUDIO_FORMATS: &[&str] = &["mp3", "wav", "flac", "ogg", "m4a"];
+const MAX_TRACKS: usize = 8;
+const MAX_TRACK_BYTES: usize = 16 << 20;
+const MAX_AUDIO_BYTES: usize = 32 << 20;
+
+pub struct Track {
+    pub title: String,
+    pub format: String,
+    pub bytes: std::sync::Arc<[u8]>,
+}
+
+fn read_tracks(header: &Value, body: &[u8], image_end: usize) -> Result<Vec<Track>, String> {
+    let Some(audio) = header.get("audio") else { return Ok(Vec::new()) };
+    let invalid = "Card 音频目录无效。";
+    let entries = audio.as_array().filter(|v| v.len() <= MAX_TRACKS).ok_or(invalid)?;
+    let mut tracks = Vec::new();
+    let mut last = image_end;
+    for entry in entries {
+        let start = entry["offset"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or(invalid)?;
+        let len = entry["length"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or(invalid)?;
+        if start != last || !(1..=MAX_TRACK_BYTES).contains(&len) {
+            return Err(invalid.into());
+        }
+        last = start.checked_add(len).filter(|end| *end <= body.len() && *end - image_end <= MAX_AUDIO_BYTES)
+            .ok_or(invalid)?;
+        let title = entry["title"].as_str().unwrap_or("").trim();
+        if title.chars().count() > 80 || title.chars().any(char::is_control) {
+            return Err(invalid.into());
+        }
+        let format = entry["format"].as_str().ok_or(invalid)?;
+        if !AUDIO_FORMATS.contains(&format) {
+            return Err(invalid.into());
+        }
+        tracks.push(Track {
+            title: if title.is_empty() { format!("音频 {}", tracks.len() + 1) } else { title.into() },
+            format: format.into(),
+            bytes: body[start..last].into(),
+        });
+    }
+    Ok(tracks)
+}
+
 pub struct CardFile {
     pub meta: Meta,
-    key: String,
+    key: Option<String>,
+    pub tracks: Vec<Track>,
     layers: Vec<(String, Vec<u8>)>,
 }
 
 impl CardFile {
     pub fn read(path: &Path) -> Result<Self, String> {
-        let bytes = fs::read(path).map_err(|error| format!("打不开这张闪卡：{error}"))?;
+        let bytes = fs::read(path).map_err(|error| format!("打不开这张 Card：{error}"))?;
         Self::parse(&bytes)
     }
 
     fn parse(bytes: &[u8]) -> Result<Self, String> {
-        let invalid = || String::from("这不是有效的 Rune 闪卡文件。");
+        Self::parse_parts(bytes).map(|(card, _, _)| card)
+    }
+
+    /// The editor reuses the original header and image bytes without re-encoding.
+    fn parse_parts(bytes: &[u8]) -> Result<(Self, Value, &[u8]), String> {
+        let invalid = || String::from("这不是有效的 Rune Card 文件。");
         if bytes.len() < 16 || &bytes[..8] != MAGIC {
             return Err(invalid());
         }
         let word = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
         if word(8) > FORMAT {
-            return Err(String::from("这张闪卡需要新版 Rune 才能打开。"));
+            return Err(String::from("这张 Card 需要新版 Rune 才能打开。"));
         }
         let header_end = 16usize
             .checked_add(word(12) as usize)
@@ -74,6 +121,7 @@ impl CardFile {
         let body = &bytes[header_end..];
 
         let mut layers = Vec::new();
+        let mut image_end = 0;
         for entry in header["layers"].as_array().ok_or_else(invalid)? {
             let name = entry["name"].as_str().ok_or_else(invalid)?;
             let offset = entry["offset"].as_u64().ok_or_else(invalid)? as usize;
@@ -82,6 +130,7 @@ impl CardFile {
                 .checked_add(length)
                 .filter(|&end| end <= body.len())
                 .ok_or_else(invalid)?;
+            image_end = image_end.max(end);
             layers.push((name.to_string(), body[offset..end].to_vec()));
         }
         if LAYERS[..REQUIRED_LAYERS]
@@ -90,17 +139,14 @@ impl CardFile {
         {
             return Err(invalid());
         }
-        let key = unseal(&header).ok_or_else(invalid)?;
-        Ok(Self {
+        let key = read_key(&header)?;
+        let card = Self {
             meta: Meta::from_header(&header),
+            tracks: read_tracks(&header, body, image_end)?,
             key,
             layers,
-        })
-    }
-
-    /// The access key on the card. Never show it in the window or print it.
-    pub(crate) fn key(&self) -> &str {
-        &self.key
+        };
+        Ok((card, header, &body[..image_end]))
     }
 
     fn layer(&self, name: &str) -> Option<&[u8]> {
@@ -109,6 +155,21 @@ impl CardFile {
             .find(|(layer, _)| layer == name)
             .map(|(_, bytes)| bytes.as_slice())
     }
+}
+
+/// Older art-only cards use one zero byte (identical one-byte seal and pad).
+/// Missing or empty pairs also mean no key. A partial pair is still corruption.
+fn read_key(header: &Value) -> Result<Option<String>, String> {
+    let empty = |value: &Value| value.is_null() || value.as_str() == Some("");
+    if empty(&header["seal"]) && empty(&header["pad"]) {
+        return Ok(None);
+    }
+    let damaged = || String::from("Card 密钥已损坏。");
+    let raw = unseal(header).ok_or_else(damaged)?;
+    if raw == "\0" || raw.eq_ignore_ascii_case("DEMO-0000-0000-0000-0000") {
+        return Ok(None);
+    }
+    Ok(Some(raw))
 }
 
 fn unseal(header: &Value) -> Option<String> {
@@ -290,8 +351,94 @@ impl Meta {
 // ---------------------------------------------------------------------------------------
 // `rune card ...`
 
+impl CardFile {
+    /// Normalize only when loading into Rune. Never display the access key.
+    pub fn access_key(&self) -> Result<Option<String>, String> {
+        self.key.as_deref().map(|raw| {
+            crate::parse_access_key(raw).map(|(_, key)| key)
+                .map_err(|_| String::from("这张 Card 里的密钥已损坏，无法兑换。"))
+        }).transpose()
+    }
+}
+
+fn audio_files(args: &[String]) -> Result<Vec<PathBuf>, String> {
+    let mut paths = Vec::new();
+    for (i, arg) in args.iter().enumerate() {
+        if arg == "--audio" {
+            let path = args.get(i + 1).filter(|p| !p.starts_with("--")).ok_or("--audio needs a file")?;
+            paths.push(PathBuf::from(path));
+        }
+    }
+    if paths.len() > MAX_TRACKS {
+        return Err("最多添加 8 段音频。".into());
+    }
+    Ok(paths)
+}
+
+fn add_audio(header: &mut Value, body: &mut Vec<u8>, paths: &[PathBuf]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let image_end = body.len();
+    let mut entries = Vec::new();
+    for path in paths {
+        let size = fs::metadata(path).map_err(|e| e.to_string())?.len();
+        if size == 0 || size > MAX_TRACK_BYTES as u64 || body.len() - image_end + size as usize > MAX_AUDIO_BYTES {
+            return Err("音频文件需非空，单段最多 16 MiB，合计最多 32 MiB。".into());
+        }
+        let format = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+        if !AUDIO_FORMATS.contains(&format.as_str()) {
+            return Err("支持 MP3、WAV、FLAC、OGG 和 M4A。".into());
+        }
+        let title = path.file_stem().unwrap_or_default().to_string_lossy().chars().take(80).collect::<String>();
+        let bytes = fs::read(path).map_err(|e| e.to_string())?;
+        entries.push(json!({"title": title, "format": format, "offset": body.len(), "length": bytes.len()}));
+        body.extend_from_slice(&bytes);
+    }
+    header["audio"] = Value::Array(entries);
+    for track in read_tracks(header, body, image_end)? {
+        crate::audio::decode(&track).map_err(|_| format!("无法解码音频：{}", track.title))?;
+    }
+    Ok(())
+}
+
+fn write_card(out: &Path, header: &Value, body: &[u8], create_new: bool) -> Result<(), String> {
+    use std::io::Write;
+    let header = serde_json::to_vec(header).map_err(|e| e.to_string())?;
+    let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).create_new(create_new)
+        .open(out).map_err(|e| format!("write {}: {e}", out.display()))?;
+    for bytes in [MAGIC.as_slice(), &FORMAT.to_le_bytes(), &(header.len() as u32).to_le_bytes(), &header, body] {
+        file.write_all(bytes).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Replace the playlist on a copy, preserving the original art and credentials.
+fn attach_audio(args: &[String]) -> Result<(), String> {
+    let src = args.first().ok_or("card audio needs a .runecard file")?;
+    let paths = audio_files(args)?;
+    if paths.is_empty() {
+        return Err("card audio needs --audio FILE".into());
+    }
+    if args.iter().any(|arg| arg == "--view-only") {
+        return Err("card audio 保留原卡密钥。制作纯观赏版请使用 card pack --view-only。".into());
+    }
+    let out = PathBuf::from(crate::required_option(args, "--out")?);
+    let bytes = fs::read(src).map_err(|e| e.to_string())?;
+    let (card, mut header, images) = CardFile::parse_parts(&bytes)?;
+    let keyed = card.access_key()?.is_some();
+    drop(card);
+    let mut body = images.to_vec();
+    add_audio(&mut header, &mut body, &paths)?;
+    write_card(&out, &header, &body, true)?;
+    println!("wrote {} ({} tracks, {})", out.display(), paths.len(),
+        if keyed { "contains access key, keep private" } else { "view only" });
+    Ok(())
+}
+
 pub fn command(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
+        Some("audio") => attach_audio(&args[1..]),
         Some("pack") => {
             let options = &args[1..];
             let summary = pack(&PackOptions {
@@ -299,6 +446,8 @@ pub fn command(args: &[String]) -> Result<(), String> {
                 meta: PathBuf::from(crate::required_option(options, "--meta")?),
                 gift: crate::optional_option(options, "--gift").map(PathBuf::from),
                 key_file: crate::optional_option(options, "--key-file").map(PathBuf::from),
+                audio: audio_files(options)?,
+                view_only: options.iter().any(|arg| arg == "--view-only"),
                 out: PathBuf::from(crate::required_option(options, "--out")?),
                 headline: crate::optional_option(options, "--headline"),
                 subline: crate::optional_option(options, "--subline"),
@@ -322,7 +471,11 @@ pub fn command(args: &[String]) -> Result<(), String> {
             println!("from:     {}", meta.from);
             println!("layers:   {}", card.layers.iter().map(|(name, bytes)| format!("{name} {} KB", bytes.len() / 1024)).collect::<Vec<_>>().join(", "));
             println!("glints:   {}", meta.glints.len());
-            println!("key:      {} (hidden)", if crate::parse_access_key(card.key()).is_ok() { "valid format" } else { "INVALID format" });
+            println!("audio:    {} tracks", card.tracks.len());
+            for track in &card.tracks {
+                println!("          {} ({}, {} bytes)", track.title, track.format, track.bytes.len());
+            }
+            println!("key:      {}", if card.access_key()?.is_some() { "valid format (hidden)" } else { "none (view only)" });
             Ok(())
         }
         Some("render") => {
@@ -372,7 +525,7 @@ pub fn command(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(String::from(
-            "usage: card pack --layers DIR --meta META.json (--gift GIFT.json | --key-file FILE) --out CARD.runecard\n       card info CARD.runecard\n       card render CARD.runecard --out PNG [--yaw D] [--pitch D] [--time T] [--width PX]",
+            "usage: card pack --layers DIR --meta META.json (--view-only | --gift GIFT.json | --key-file FILE) [--audio FILE]... --out CARD.runecard\n       card audio CARD.runecard --audio FILE [--audio FILE]... --out NEW.runecard\n       card info CARD.runecard\n       card render CARD.runecard --out PNG [--yaw D] [--pitch D] [--time T] [--width PX]",
         )),
     }
 }
@@ -382,6 +535,8 @@ struct PackOptions {
     meta: PathBuf,
     gift: Option<PathBuf>,
     key_file: Option<PathBuf>,
+    view_only: bool,
+    audio: Vec<PathBuf>,
     out: PathBuf,
     headline: Option<String>,
     subline: Option<String>,
@@ -396,12 +551,7 @@ fn read_json(path: &Path) -> Result<Value, String> {
         .map_err(|error| format!("{} is not valid JSON: {error}", path.display()))
 }
 
-fn pack(options: &PackOptions) -> Result<String, String> {
-    let scene = read_json(&options.meta)?;
-    let gift = match &options.gift {
-        Some(path) => read_json(path)?,
-        None => Value::Null,
-    };
+fn pack_key(options: &PackOptions, gift: &Value) -> Result<String, String> {
     let raw_key = match &options.key_file {
         Some(path) => {
             let text = fs::read_to_string(path).map_err(|error| format!("read {}: {error}", path.display()))?;
@@ -413,10 +563,27 @@ fn pack(options: &PackOptions) -> Result<String, String> {
         None => gift["secret_key"]
             .as_str()
             .map(str::to_string)
-            .ok_or_else(|| String::from("card pack needs the access key: --gift with secret_key, or --key-file"))?,
+            .ok_or_else(|| String::from("use --view-only, --gift with secret_key, or --key-file"))?,
     };
     // The error text of parse_access_key never repeats the key.
-    let (_, key) = crate::parse_access_key(&raw_key)?;
+    crate::parse_access_key(&raw_key).map(|(_, key)| key)
+}
+
+fn pack(options: &PackOptions) -> Result<String, String> {
+    let scene = read_json(&options.meta)?;
+    let gift = match &options.gift {
+        Some(path) => read_json(path)?,
+        None => Value::Null,
+    };
+    let key = if options.view_only {
+        if options.key_file.is_some() {
+            return Err(String::from("--view-only cannot be combined with --key-file"));
+        }
+        // Keep the legacy one-byte marker for existing RuneCard viewers.
+        String::from("\0")
+    } else {
+        pack_key(options, &gift)?
+    };
 
     let mut body = Vec::new();
     let mut entries = Vec::new();
@@ -447,7 +614,7 @@ fn pack(options: &PackOptions) -> Result<String, String> {
             .unwrap_or_else(|| fallback.to_string())
     };
     let pick = |key: &str| scene.get(key).cloned().unwrap_or(Value::Null);
-    let header = json!({
+    let mut header = json!({
         "format": FORMAT,
         "title": scene["title"].as_str().unwrap_or(""),
         "headline": pick_text(&options.headline, "headline", scene["subtitle"].as_str().unwrap_or("")),
@@ -470,27 +637,15 @@ fn pack(options: &PackOptions) -> Result<String, String> {
         "pad": to_hex(&pad),
         "layers": entries,
     });
-    let header = serde_json::to_vec(&header).map_err(|error| error.to_string())?;
-    let mut file = Vec::with_capacity(16 + header.len() + body.len());
-    file.extend_from_slice(MAGIC);
-    file.extend_from_slice(&FORMAT.to_le_bytes());
-    file.extend_from_slice(&(header.len() as u32).to_le_bytes());
-    file.extend_from_slice(&header);
-    file.extend_from_slice(&body);
-    fs::write(&options.out, &file).map_err(|error| format!("write {}: {error}", options.out.display()))?;
+    add_audio(&mut header, &mut body, &options.audio)?;
+    write_card(&options.out, &header, &body, false)?;
     Ok(format!(
-        "wrote {} ({} KB, {} layers, key sealed)",
+        "wrote {} ({} KB, {} layers, {})",
         options.out.display(),
-        file.len() / 1024,
-        entries_len(&header)
+        body.len() / 1024,
+        entries.len(),
+        if options.view_only || key == "DEMO-0000-0000-0000-0000" { "view only" } else { "key sealed" }
     ))
-}
-
-fn entries_len(header: &[u8]) -> usize {
-    serde_json::from_slice::<Value>(header)
-        .ok()
-        .and_then(|value| value["layers"].as_array().map(Vec::len))
-        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -626,7 +781,7 @@ impl Card {
                     scope.spawn(move || {
                         bytes.map(|bytes| {
                             let image = image::load_from_memory(bytes)
-                                .map_err(|error| format!("闪卡图片无法解码：{error}"))?
+                                .map_err(|error| format!("Card 图片无法解码：{error}"))?
                                 .to_rgba8();
                             let (width, height) = image.dimensions();
                             Ok(Texture::from_rgba(
@@ -642,12 +797,12 @@ impl Card {
                 .collect();
             handles
                 .into_iter()
-                .map(|handle| handle.join().unwrap_or_else(|_| Some(Err(String::from("闪卡解码失败。")))))
+                .map(|handle| handle.join().unwrap_or_else(|_| Some(Err(String::from("Card 解码失败。")))))
                 .collect()
         });
         let mut textures = decoded.into_iter();
         let mut next = || -> Result<Option<Texture>, String> { textures.next().flatten().transpose() };
-        let missing = || String::from("这不是有效的 Rune 闪卡文件。");
+        let missing = || String::from("这不是有效的 Rune Card 文件。");
         Ok(Self {
             meta: file.meta.clone(),
             bg: next()?.ok_or_else(missing)?,
@@ -1845,6 +2000,48 @@ mod tests {
         let bytes = random_bytes(23);
         assert_eq!(from_hex(&to_hex(&bytes)).unwrap(), bytes);
         assert!(from_hex("abc").is_none());
+    }
+
+    #[test]
+    fn distinguishes_viewing_cards_from_damaged_keys() {
+        for header in [json!({}), json!({"seal":"","pad":""}), json!({"seal":"af","pad":"af"})] {
+            assert!(read_key(&header).unwrap().is_none());
+        }
+        for header in [json!({"pad":"af"}), json!({"seal":"ff","pad":"0000"}), json!({"seal":"zz","pad":"zz"})] {
+            assert!(read_key(&header).is_err());
+        }
+        let key = b"TEST-1111-2222-3333-4444";
+        let header = json!({"seal":to_hex(key), "pad":"00".repeat(key.len())});
+        assert!(read_key(&header).unwrap().is_some());
+    }
+
+    #[test]
+    fn audio_offsets_follow_images_and_preserve_order() {
+        let header = json!({"audio":[
+            {"format":"wav", "offset":2, "length":2, "title":"One"},
+            {"format":"mp3", "offset":4, "length":1}
+        ]});
+        let tracks = read_tracks(&header, b"ab123", 2).unwrap();
+        assert_eq!(&*tracks[0].bytes, b"12");
+        assert_eq!(&*tracks[1].bytes, b"3");
+        assert_eq!(tracks[1].title, "音频 2");
+        assert!(read_tracks(&header, b"ab12", 2).is_err());
+        assert!(read_tracks(&header, b"ab123", 3).is_err());
+        assert!(read_tracks(&json!({}), b"", 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn rejects_bad_audio_directory() {
+        let entry = json!({"format":"wav","offset":0,"length":1});
+        for (field, bad) in [
+            ("offset",json!(u64::MAX)), ("length",json!(0)), ("length",json!(MAX_TRACK_BYTES+1)),
+            ("format",json!("url")), ("title",json!("x".repeat(81))),
+        ] {
+            let mut item = entry.clone();
+            item[field] = bad;
+            assert!(read_tracks(&json!({"audio":[item]}), b"x", 0).is_err());
+        }
+        assert!(read_tracks(&json!({"audio":vec![entry;9]}), b"x", 0).is_err());
     }
 
     #[test]

@@ -336,6 +336,16 @@ pub fn run(card: Option<PathBuf>) -> Result<(), String> {
             }
         }
     });
+    ui.on_audio_control({
+        let cards = Rc::clone(&cards);
+        move |step| {
+            if let Ok(mut cards) = cards.try_borrow_mut() {
+                if cards.screen == 1 {
+                    cards.player.control(step);
+                }
+            }
+        }
+    });
     ui.on_card_primary_clicked({
         let cards = Rc::clone(&cards);
         let shared = Arc::clone(&shared);
@@ -380,21 +390,25 @@ pub fn run(card: Option<PathBuf>) -> Result<(), String> {
         open_card(&ui, &mut cards.borrow_mut(), path);
     }
 
-    spawn_scan(&shared);
-    spawn_powershell(&shared);
-    spawn_chrome_scan(&shared);
-    spawn_rune_update_check(&shared);
-    spawn_running_watch(&shared);
-
     render(&ui, &shared);
     let frames = Timer::default();
     {
         let weak = ui.as_weak();
         let shared = Arc::clone(&shared);
         let cards = Rc::clone(&cards);
+        let mut started = false;
         frames.start(TimerMode::Repeated, Duration::from_millis(16), move || {
             if let (Some(ui), Ok(mut cards)) = (weak.upgrade(), cards.try_borrow_mut()) {
                 frame(&ui, &shared, &mut cards);
+                // Opening a viewing card from Explorer should work entirely offline.
+                if !started && (cards.screen == 0 || cards.key.is_some()) {
+                    started = true;
+                    spawn_scan(&shared);
+                    spawn_powershell(&shared);
+                    spawn_chrome_scan(&shared);
+                    spawn_rune_update_check(&shared);
+                    spawn_running_watch(&shared);
+                }
             }
         });
     }
@@ -643,8 +657,6 @@ fn render(ui: &MainWindow, shared: &Arc<Shared>) {
         (String::from("已连接 Rune 线路"), false)
     } else if !view.status.is_empty() {
         (view.status.clone(), view.status_error)
-    } else if view.shell_failed && !view.shell_busy {
-        (format!("PowerShell 7：{}", view.shell_status), false)
     } else if idle && view.outside_running {
         (
             String::from("ChatGPT 已经在运行，但没有走 Rune 线路。先关闭它，再从这里启动。"),
@@ -816,7 +828,7 @@ fn watch_dropped_files(ui: &MainWindow, shared: &Arc<Shared>) {
                 if card::is_card_path(&path.to_string_lossy()) {
                     view.open_card = Some(path.clone());
                 } else if view.task == Task::Idle {
-                    view.status = String::from("这不是闪卡文件。闪卡的文件名以 .runecard 结尾。");
+                    view.status = String::from("请选择 .runecard 文件。");
                     view.status_error = true;
                 }
             }
@@ -1211,6 +1223,7 @@ const CELEBRATION: Duration = Duration::from_millis(1900);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CardPhase {
     Loading,
+    Viewing,
     /// Not redeemed yet.
     Ready,
     /// Its key is the one in use.
@@ -1222,6 +1235,12 @@ enum CardPhase {
     Failed,
     /// The file could not be read.
     Broken,
+}
+
+impl CardPhase {
+    fn interactive(self) -> bool {
+        matches!(self, Self::Viewing | Self::Ready | Self::Owned | Self::Failed)
+    }
 }
 
 /// Where the card is while it floats over the desktop.
@@ -1236,7 +1255,8 @@ enum Floating {
 struct Loaded {
     card: Card,
     /// Normalized access key. Never shown.
-    key: String,
+    key: Option<String>,
+    tracks: Vec<card::Track>,
 }
 
 struct CardUi {
@@ -1245,7 +1265,8 @@ struct CardUi {
     path: Option<PathBuf>,
     loading: Option<Receiver<Result<Loaded, String>>>,
     card: Option<Arc<Card>>,
-    key: String,
+    key: Option<String>,
+    player: crate::audio::Player,
     headline: String,
     subline: String,
     accents: Vec<[u8; 3]>,
@@ -1288,7 +1309,8 @@ impl CardUi {
             path: None,
             loading: None,
             card: None,
-            key: String::new(),
+            key: None,
+            player: crate::audio::Player::default(),
             headline: String::new(),
             subline: String::new(),
             accents: Vec::new(),
@@ -1316,10 +1338,13 @@ impl CardUi {
         }
     }
 
-    /// Ready or Owned, depending on whether this card's key is the one in use.
+    /// An absent card key must never match an unactivated profile.
     fn settled_phase(&self, shared: &Shared) -> CardPhase {
+        let Some(key) = self.key.as_deref() else {
+            return CardPhase::Viewing;
+        };
         let config = shared.config.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if crate::active_key(&config) == Some(self.key.as_str()) {
+        if crate::active_key(&config) == Some(key) {
             CardPhase::Owned
         } else {
             CardPhase::Ready
@@ -1332,7 +1357,7 @@ impl CardUi {
             self.screen = 1;
             return;
         }
-        if matches!(self.phase, CardPhase::Ready | CardPhase::Owned | CardPhase::Failed) {
+        if self.phase.interactive() {
             self.phase = self.settled_phase(shared);
         }
         self.scene = Scene::new(CANVAS_WIDTH, CANVAS_HEIGHT);
@@ -1357,8 +1382,10 @@ fn open_card(ui: &MainWindow, cards: &mut CardUi, path: PathBuf) {
     cards.auto_at = None;
     cards.path = Some(path.clone());
     cards.card = None;
-    cards.key.clear();
-    cards.headline = String::from("闪卡");
+    cards.key = None;
+    cards.player = crate::audio::Player::default();
+    cards.rested = false;
+    cards.headline = String::from("Card");
     cards.subline.clear();
     cards.message.clear();
     cards.scene = Scene::new(CANVAS_WIDTH, CANVAS_HEIGHT);
@@ -1369,10 +1396,9 @@ fn open_card(ui: &MainWindow, cards: &mut CardUi, path: PathBuf) {
     cards.loading = Some(receiver);
     thread::spawn(move || {
         let result = CardFile::read(&path).and_then(|file| {
-            let (_, key) = crate::parse_access_key(file.key())
-                .map_err(|_| String::from("这张闪卡里的密钥已损坏，无法兑换。"))?;
+            let key = file.access_key()?;
             let card = Card::decode(&file, texture_width)?;
-            Ok(Loaded { card, key })
+            Ok(Loaded { card, key, tracks: file.tracks })
         });
         let _ = sender.send(result);
     });
@@ -1380,6 +1406,10 @@ fn open_card(ui: &MainWindow, cards: &mut CardUi, path: PathBuf) {
 
 fn card_primary(shared: &Arc<Shared>, cards: &mut CardUi) {
     match cards.phase {
+        CardPhase::Viewing => {
+            cards.last_pointer = Instant::now();
+            cards.scene.flip();
+        }
         CardPhase::Ready | CardPhase::Failed => start_card_redeem(shared, cards),
         CardPhase::Owned => {
             if shared.view().task == Task::Idle && !cards.scene.busy() {
@@ -1393,7 +1423,8 @@ fn card_primary(shared: &Arc<Shared>, cards: &mut CardUi) {
 }
 
 fn start_card_redeem(shared: &Arc<Shared>, cards: &mut CardUi) {
-    if cards.scene.busy() || !shared.begin(Task::Activating, "正在兑换闪卡…") {
+    let Some(key) = cards.key.clone() else { return };
+    if cards.scene.busy() || !shared.begin(Task::Activating, "正在兑换 Card…") {
         return;
     }
     cards.phase = CardPhase::Redeeming;
@@ -1401,7 +1432,6 @@ fn start_card_redeem(shared: &Arc<Shared>, cards: &mut CardUi) {
     cards.scene.spin();
     let (sender, receiver) = mpsc::channel();
     cards.redeem = Some(receiver);
-    let key = cards.key.clone();
     let source = cards.path.clone();
     let shared = Arc::clone(shared);
     thread::spawn(move || {
@@ -1424,7 +1454,7 @@ fn start_card_redeem(shared: &Arc<Shared>, cards: &mut CardUi) {
                 }
             }
         }
-        shared.finish(result.clone().map(|()| String::from("闪卡已兑换。")));
+        shared.finish(result.clone().map(|()| String::from("Card 已兑换。")));
         let _ = sender.send(result);
     });
 }
@@ -1466,7 +1496,7 @@ fn frame(ui: &MainWindow, shared: &Arc<Shared>, cards: &mut CardUi) {
         let result = match receiver.try_recv() {
             Ok(result) => Some(result),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Err(String::from("闪卡没有打开。"))),
+            Err(TryRecvError::Disconnected) => Some(Err(String::from("Card 没有打开。"))),
         };
         if let Some(result) = result {
             cards.loading = None;
@@ -1477,7 +1507,7 @@ fn frame(ui: &MainWindow, shared: &Arc<Shared>, cards: &mut CardUi) {
                         .into_iter()
                         .find(|text| !text.is_empty())
                         .cloned()
-                        .unwrap_or_else(|| String::from("闪卡"));
+                        .unwrap_or_else(|| String::from("Card"));
                     cards.subline = match (meta.to.is_empty(), meta.from.is_empty()) {
                         (false, false) => format!("{} · 给 {}，来自 {}", meta.subline, meta.to, meta.from),
                         (false, true) => format!("{} · 给 {}", meta.subline, meta.to),
@@ -1488,10 +1518,11 @@ fn frame(ui: &MainWindow, shared: &Arc<Shared>, cards: &mut CardUi) {
                     .to_string();
                     cards.accents = meta.accents();
                     cards.key = loaded.key;
+                    cards.player.tracks = loaded.tracks;
                     cards.card = Some(Arc::new(loaded.card));
                     cards.phase = cards.settled_phase(shared);
                     cards.scene.show();
-                    if cards.auto {
+                    if cards.auto && cards.key.is_some() {
                         cards.auto_at = Some(now + Duration::from_millis(1600));
                     }
                 }
@@ -1559,6 +1590,9 @@ fn frame(ui: &MainWindow, shared: &Arc<Shared>, cards: &mut CardUi) {
     }
     if cards.screen != 1 {
         cards.auto_at = None;
+        cards.player.stop();
+    } else {
+        cards.player.tick();
     }
 
     poll_float(ui, cards);
@@ -1643,18 +1677,19 @@ fn render_card_page(ui: &MainWindow, shared: &Shared, cards: &mut CardUi, now: I
     let activated = crate::key_activated(&shared.config());
     let idle = task == Task::Idle;
     let (status, error, primary, enabled) = match cards.phase {
-        CardPhase::Loading => ("正在展开闪卡…".to_string(), false, "兑换", false),
+        CardPhase::Loading => ("正在展开 Card…".to_string(), false, "加载中", false),
+        CardPhase::Viewing => ("纯观赏模式".to_string(), false, "翻面", true),
         CardPhase::Ready if !idle => ("Rune 正忙，完成后再兑换。".to_string(), false, "兑换", false),
         CardPhase::Ready if activated => ("兑换后会替换当前的密钥，并启动 ChatGPT。".to_string(), false, "兑换", true),
         CardPhase::Ready => ("兑换后自动启动 ChatGPT。".to_string(), false, "兑换", true),
-        CardPhase::Owned if task == Task::Running => ("这张闪卡已兑换。".to_string(), false, "ChatGPT 运行中", false),
+        CardPhase::Owned if task == Task::Running => ("已兑换".to_string(), false, "ChatGPT 运行中", false),
         CardPhase::Owned if outside => (
             "ChatGPT 已经在运行，但没有走 Rune 线路。先关闭它。".to_string(),
             false,
             "启动 ChatGPT",
             false,
         ),
-        CardPhase::Owned => ("这张闪卡已兑换。".to_string(), false, "启动 ChatGPT", idle),
+        CardPhase::Owned => ("已兑换".to_string(), false, "启动 ChatGPT", idle),
         CardPhase::Redeeming => ("正在验证…".to_string(), false, "正在兑换…", false),
         CardPhase::Celebrating => ("兑换成功".to_string(), false, "兑换成功", false),
         CardPhase::Leaving => ("正在进入 ChatGPT…".to_string(), false, "正在进入 ChatGPT…", false),
@@ -1664,8 +1699,14 @@ fn render_card_page(ui: &MainWindow, shared: &Shared, cards: &mut CardUi, now: I
     let (status, error, enabled) = if cards.floating == Floating::No {
         (status, error, enabled)
     } else {
-        (String::from("闪卡在桌面上，按 Esc 收回。"), false, false)
+        (String::from("Card 在桌面上，按 Esc 收回。"), false, false)
     };
+    ui.set_audio_count(cards.player.tracks.len() as i32);
+    if !cards.player.tracks.is_empty() {
+        ui.set_audio_title(cards.player.title().into());
+        ui.set_audio_playing(cards.player.playing());
+        ui.set_audio_progress(cards.player.progress());
+    }
     ui.set_card_headline(cards.headline.as_str().into());
     ui.set_card_subline(cards.subline.as_str().into());
     ui.set_card_status(status.into());
@@ -1673,10 +1714,9 @@ fn render_card_page(ui: &MainWindow, shared: &Shared, cards: &mut CardUi, now: I
     ui.set_card_primary(primary.into());
     ui.set_card_primary_enabled(enabled);
     ui.set_card_loading(cards.phase == CardPhase::Loading);
-    ui.set_card_links(
-        cards.floating == Floating::No
-            && matches!(cards.phase, CardPhase::Ready | CardPhase::Owned | CardPhase::Failed | CardPhase::Broken),
-    );
+    ui.set_card_viewing(cards.phase == CardPhase::Viewing);
+    ui.set_card_can_float(cfg!(windows));
+    ui.set_card_links(cards.floating == Floating::No && cards.phase.interactive());
     if cards.floating == Floating::Out {
         return;
     }
@@ -1750,7 +1790,7 @@ fn float_card(ui: &MainWindow, cards: &mut CardUi) {
     if cards.floating != Floating::No
         || cards.scene.busy()
         || !cards.scene.visible()
-        || !matches!(cards.phase, CardPhase::Ready | CardPhase::Owned | CardPhase::Failed)
+        || !cards.phase.interactive()
     {
         return;
     }
@@ -1985,8 +2025,8 @@ mod win {
         const OFN_PATHMUSTEXIST: u32 = 0x800;
         const OFN_FILEMUSTEXIST: u32 = 0x1000;
         const OFN_EXPLORER: u32 = 0x80000;
-        let filter: Vec<u16> = "闪卡 (*.runecard)\0*.runecard\0\0".encode_utf16().collect();
-        let title = wide("选择闪卡");
+        let filter: Vec<u16> = "Card (*.runecard)\0*.runecard\0\0".encode_utf16().collect();
+        let title = wide("选择 Card");
         let extension = wide("runecard");
         let mut file = vec![0u16; 4096];
         let mut dialog = OpenFileName {
@@ -2063,7 +2103,7 @@ mod win {
     pub fn register_card_type(exe: &str) {
         let entries = [
             (String::from("Software\\Classes\\.runecard"), String::from("Rune.Card")),
-            (String::from("Software\\Classes\\Rune.Card"), String::from("Rune 闪卡")),
+            (String::from("Software\\Classes\\Rune.Card"), String::from("Rune Card")),
             (String::from("Software\\Classes\\Rune.Card\\DefaultIcon"), format!("\"{exe}\",0")),
             (
                 String::from("Software\\Classes\\Rune.Card\\shell\\open\\command"),
@@ -2190,5 +2230,32 @@ mod win {
     }
     pub fn pick_card_file(_owner: isize) -> Option<std::path::PathBuf> {
         None
+    }
+}
+
+#[cfg(test)]
+mod card_tests {
+    use super::*;
+
+    #[test]
+    fn viewing_does_not_activate_or_launch() {
+        let shared = Arc::new(Shared {
+            config: Mutex::new(AppConfig::empty()),
+            config_path: PathBuf::from("config.conf"),
+            view: Mutex::new(View::default()),
+        });
+        let mut cards = CardUi::new(&shared);
+        cards.phase = cards.settled_phase(&shared);
+        assert!(cards.phase.interactive());
+        assert_eq!(cards.phase, CardPhase::Viewing);
+        cards.reshow(&shared);
+        card_primary(&shared, &mut cards);
+        start_card_redeem(&shared, &mut cards);
+        assert!(cards.redeem.is_none());
+        assert_eq!(cards.phase, CardPhase::Viewing);
+        assert!(shared.view().task == Task::Idle);
+        assert!(!shared.view().launch_pending);
+        cards.key = Some("example".into());
+        assert_eq!(cards.settled_phase(&shared), CardPhase::Ready);
     }
 }

@@ -26,7 +26,7 @@ Each project has its own build instructions and signing key. Neither is included
 - Sends ChatGPT through a local gateway on 127.0.0.1, so proxy passwords never appear in a command line or URL.
 - While a Rune-launched ChatGPT runs on Windows, routes the browser's ChatGPT sign-in pages through the same route with a PAC script, and restores the previous setting afterwards.
 - Uses the supplied dog illustration as the Windows application icon.
-- Opens `.runecard` flash cards: a 3D holo card that carries the access key and redeems it with one click.
+- Opens 3D holographic Cards with optional embedded audio and optional access keys.
 - Finds, installs and updates the ChatGPT desktop app, checks Chrome, and detects PowerShell 7.
 - Minimizes to the tray while ChatGPT runs; clicking the running indicator closes ChatGPT and quits Rune.
 - Offers a local browser control panel bound to 127.0.0.1.
@@ -45,25 +45,21 @@ rune.exe launch main
 
 The key is checked through `proxy.rune.ing` before it is saved. Each key is its own account on the proxy, so one key can be revoked without touching the others.
 
-## Flash cards
+## Rune Card
 
-A `.runecard` file is a flash card with the access key sealed inside. Drag it onto the Rune window (or click there to pick it) and Rune redeems it by itself; a card opened with Rune from Explorer waits for the 兑换 button. Redeeming activates the key and starts ChatGPT.
+Open a `.runecard` from Explorer or choose **打开 Card** in Rune. Cards without a key open for viewing only. Drag to turn, click 翻面 to flip, or double-click to float the Card on the Windows desktop. Press Esc to bring it back. Embedded tracks start only when you press play.
 
-On the card page:
-
-- Drag the card to turn it; the 翻面 link shows the back.
-- Double-click the card, or drag it past the edge of the window, to fly it out onto the desktop at half the screen height, with no frame or background. It tilts with the mouse, and the mouse wheel zooms it.
-- Press Esc (the hint is shown at the bottom of the screen) to send it back into Rune.
-
-Cards are packed from layer images and the card metadata:
+For a Card with an access key, opening it from Explorer waits for 兑换. Dropping it onto the Rune window or picking it on the home page automatically redeems it and starts ChatGPT. Keep keyed Cards private.
 
 ~~~text
-rune.exe card pack --layers DIR --meta META.json --gift GIFT.json --out CARD.runecard
-rune.exe card info CARD.runecard
-rune.exe card render CARD.runecard --out card.png
+rune.exe card pack --layers DIR --meta META.json --view-only --out ART.runecard
+rune.exe card pack --layers DIR --meta META.json --gift GIFT.json --out GIFT.runecard
+rune.exe card audio ART.runecard --audio greeting.mp3 --audio sound.wav --out SOUND.runecard
+rune.exe card info SOUND.runecard
+rune.exe card render SOUND.runecard --out card.png
 ~~~
 
-`card info` never prints the key.
+See the [Card audio specification and examples (中文)](docs/card-audio.md) for limits, format and compatibility. Adding audio to an existing Card preserves its access key. `card info` never prints the key.
 
 ## ChatGPT installs and updates
 

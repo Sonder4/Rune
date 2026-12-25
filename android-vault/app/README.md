@@ -1,6 +1,6 @@
 # Rune Vault 0.2.0 · Android 预览版
 
-适用于 Android 10 及以上的 ARM64 和 x86_64 设备。应用 ID 为 `art.rune.vault`。与 Rune 闪卡分开安装，独立签名、独立数据目录，不申请网络、无障碍或悬浮窗权限。
+适用于 Android 10 及以上的 ARM64 和 x86_64 设备。应用 ID 为 `art.rune.vault`。与 RuneCard分开安装，独立签名、独立数据目录，不申请网络、无障碍或悬浮窗权限。
 
 **预览版未经独立安全审计。请用测试账户评估，保留原验证器和账户恢复码。** 密码和验证码放在同一库时，一次解锁可以访问两者。请勿把唯一的第二因素或恢复材料只放在这个库里。
 
@@ -27,4 +27,4 @@ bash build.sh
 
 KDBX 由 Kotpass 0.13.0 读写，Okio 3.15.0 处理流。totp-rs 6.0.0 通过 JNI 生成验证码，native/build.sh 运行 RFC 6238 附录 B 测试。ZXing Core 3.5.3 在设备上处理二维码。许可文件见 src/main/assets/licenses。
 
-应用与 Rune 闪卡共用仓库根目录的 android-common/res。Gradle 从 assets/rune-source.png 复制桌面版图标。升级请使用原签名覆盖安装，保留已有加密库。升级前建议先导出备份。
+应用与 RuneCard共用仓库根目录的 android-common/res。Gradle 从 assets/rune-source.png 复制桌面版图标。升级请使用原签名覆盖安装，保留已有加密库。升级前建议先导出备份。

@@ -2,7 +2,7 @@
  <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
  <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
- <application android:label="Rune 闪卡" android:icon="@mipmap/rune" android:allowBackup="false" android:theme="@style/Rune">
+ <application android:label="RuneCard" android:icon="@mipmap/rune" android:allowBackup="false" android:theme="@style/Rune">
  <service android:name=".Floating" android:exported="false" android:foregroundServiceType="specialUse">
  <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="User-initiated interactive floating holographic card until dismissed"/>
  </service>

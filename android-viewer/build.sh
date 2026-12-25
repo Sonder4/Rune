@@ -15,7 +15,7 @@ cp ../assets/rune-source.png "$B/res/drawable-nodpi/rune_dog.png"
 "$BT/aapt2" compile --dir "$B/res" -o "$B/res.zip"
 "$BT/aapt2" link -o "$B/base.apk" -I "$JAR" --java "$B" -A assets --manifest "$HERE/AndroidManifest.xml" \
   --min-sdk-version 26 --target-sdk-version 35 \
-  --version-code $(( $(date +%s) / 60 )) --version-name 1.3.0 "$B/res.zip"
+  --version-code $(( $(date +%s) / 60 )) --version-name 1.4.0 "$B/res.zip"
 javac -encoding UTF-8 -source 8 -target 8 -classpath "$JAR" -Xlint:-options -d "$B/classes" FrameBudget.java Gpu.java Viewer.java Foil.java Floating.java "$B/art/rune/cards/R.java"
 "$BT/d8" --release --min-api 26 --lib "$JAR" --output "$B/dex" $(find "$B/classes" -name '*.class')
 cp "$B/base.apk" "$B/unsigned.apk"

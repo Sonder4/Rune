@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod audio;
 mod card;
 mod cardview;
 mod chatgpt;
@@ -220,10 +221,11 @@ Commands:
   doctor
   ui [--port PORT]
       Advanced: a local web page for several profiles and custom routes.
-  card pack --layers DIR --meta FILE [--gift FILE | --key-file FILE] --out FILE.runecard
+  card pack --layers DIR --meta FILE [--view-only | --gift FILE | --key-file FILE] [--audio FILE]... --out FILE.runecard
+  card audio FILE.runecard --audio FILE [--audio FILE]... --out NEW.runecard
   card info FILE.runecard
   card render FILE.runecard --out FILE.png [--yaw DEG] [--pitch DEG] [--time S] [--width PX]
-      Build, inspect or preview a Rune flash card. Open a .runecard file to redeem it.
+      Build, inspect or preview a Rune flash card. Use --view-only to omit the key.
   selftest
 
 The web page listens on 127.0.0.1 only. Each isolated profile receives its own

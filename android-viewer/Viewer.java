@@ -4,6 +4,8 @@ import android.app.*;
 import android.content.*;
 import android.graphics.*;
 import android.net.Uri;
+import android.media.MediaDataSource;
+import android.media.MediaPlayer;
 import android.os.*;
 import android.provider.Settings;
 import android.view.*;
@@ -22,10 +24,91 @@ public class Viewer extends Activity {
   String error;
   static class Card {
     byte[][] images;
+    final ArrayList<Track> tracks = new ArrayList<>();
     JSONObject scene;
-    String title = "月落群山", subtitle = "示例闪卡  ·  轻触翻面，拖动看流光";
+    String title = "月落群山", subtitle = "示例 Card  ·  轻触翻面，拖动看流光";
     float gain = 1;
   }
+  // Keep the embedded bytes in memory. MediaPlayer never sees a filename or URL.
+  static final class Track extends MediaDataSource {
+    final String title;
+    final byte[] bytes;
+    Track(String name, byte[] data) {
+      title = name;
+      bytes = data;
+    }
+    public long getSize() { return bytes.length; }
+    public int readAt(long position, byte[] buffer, int offset, int count) {
+      if (position < 0 || position >= bytes.length) return -1;
+      int size = Math.min(count, bytes.length - (int)position);
+      System.arraycopy(bytes, (int)position, buffer, offset, size);
+      return size;
+    }
+    public void close() {}
+  }
+  int trackIndex;
+  MediaPlayer player;
+  boolean playing, preparing;
+  void stopAudio() {
+    MediaPlayer old = player;
+    player = null;
+    playing = preparing = false;
+    if (old != null) old.release();
+  }
+  void audioError() {
+    stopAudio();
+    stage.play.setText("重试");
+    stage.track.setText("无法播放音频");
+  }
+  void audio(int step) {
+    Card card = Foil.current;
+    if (loading || card == null || card.tracks.isEmpty()) return;
+    if (step != 0) {
+      boolean resume = playing || preparing;
+      stopAudio();
+      trackIndex = Math.floorMod(trackIndex + step, card.tracks.size());
+      stage.audioRow();
+      if (!resume) return;
+    }
+    if (preparing) return;
+    try {
+      if (player != null) {
+        if (playing) player.pause();
+        else player.start();
+        playing = !playing;
+        stage.audioRow();
+        return;
+      }
+      preparing = true;
+      stage.audioRow();
+      player = new MediaPlayer();
+      player.setOnErrorListener((mp, what, extra) -> {
+        if (mp == player) audioError();
+        return true;
+      });
+      player.setOnPreparedListener(mp -> {
+        if (mp != player) return;
+        preparing = false;
+        try {
+          mp.start();
+          playing = true;
+          stage.audioRow();
+        } catch (IllegalStateException e) { audioError(); }
+      });
+      player.setOnCompletionListener(mp -> {
+        if (mp != player) return;
+        stopAudio();
+        if (++trackIndex < card.tracks.size()) audio(0);
+        else {
+          trackIndex = 0;
+          stage.audioRow();
+        }
+      });
+      player.setDataSource(card.tracks.get(trackIndex));
+      player.prepareAsync();
+    } catch (RuntimeException e) { audioError(); }
+  }
+
   byte[] art(int id) throws IOException {
     try (InputStream in = getResources().openRawResource(id)) {
       ByteArrayOutputStream data = new ByteArrayOutputStream();
@@ -69,19 +152,22 @@ public class Viewer extends Activity {
   protected void onResume() {
     super.onResume();
     Foil.attach(stage, false);
+    stage.audioRow();
     stage.invalidate();
     if (awaiting) {
       awaiting = false;
       if (Settings.canDrawOverlays(this))
         stage.post(this::toggle);
       else {
-        error = "需允许 Rune 闪卡显示在其他应用上层";
+        error = "需允许 RuneCard 显示在其他应用上层";
         stage.invalidate();
       }
     }
   }
   @Override
   protected void onPause() {
+    if (preparing) stopAudio();
+    else if (playing) audio(0);
     Foil.detach(stage);
     super.onPause();
   }
@@ -107,6 +193,7 @@ public class Viewer extends Activity {
   }
   @Override
   protected void onDestroy() {
+    stopAudio();
     generation++;
     Foil.owners--;
     Foil.releaseIfUnused();
@@ -139,13 +226,16 @@ public class Viewer extends Activity {
       open(i.getData());
   }
   void open(Uri uri) {
+    stopAudio();
+    trackIndex = 0;
     int id = ++generation;
     loading = true;
+    stage.audioRow();
     error = null;
     stage.invalidate();
     worker.execute(() -> {
       Card card = null;
-      String message = "文件无效或损坏，请选择 .runecard 闪卡";
+      String message = "文件无效或损坏，请选择 .runecard 文件";
       try {
         Card c;
         if (uri == null) {
@@ -162,9 +252,9 @@ public class Viewer extends Activity {
         Foil.present(c);
         card = c;
       } catch (SecurityException | FileNotFoundException e) {
-        message = "无法读取，请点「打开闪卡」重新选择";
+        message = "无法读取，请点「打开 Card」重新选择";
       } catch (UnsupportedOperationException e) {
-        message = "闪卡版本过新，请更新应用";
+        message = "Card 版本过新，请更新应用";
       } catch (Exception e) { /* Do not log card contents. */
       }
       Card ready = card;
@@ -172,11 +262,12 @@ public class Viewer extends Activity {
       runOnUiThread(() -> {
         if (isDestroyed())
           return;
-        if (ready != null)
-          Foil.changed(ready);
         if (id != generation)
           return;
+        if (ready != null)
+          Foil.changed(ready);
         loading = false;
+        stage.audioRow();
         if (ready == null)
           error = failure;
         else {
@@ -240,9 +331,27 @@ public class Viewer extends Activity {
         pos += size;
       }
     }
+    if (h.has("audio")) {
+      JSONArray tracks = h.getJSONArray("audio");
+      check(tracks.length() <= 8);
+      long end = pos;
+      for (int i = 0; i < tracks.length(); ++i) {
+        JSONObject entry = tracks.getJSONObject(i);
+        long len = entry.getLong("length");
+        check(entry.getLong("offset") == pos && len > 0 && len <= (16 << 20)
+            && pos - end + len <= (32 << 20));
+        check(Arrays.asList("mp3","wav","flac","ogg","m4a").contains(entry.getString("format")));
+        String name = entry.optString("title", "").trim();
+        check(name.codePointCount(0, name.length()) <= 80 && !name.matches("(?s).*\\p{Cc}.*"));
+        byte[] bytes = new byte[(int)len];
+        in.readFully(bytes);
+        pos += len;
+        c.tracks.add(new Track(name.isEmpty() ? "音频 " + (i + 1) : name, bytes));
+      }
+    }
     c.title = h.optString("title", "").trim();
     if (c.title.isEmpty())
-      c.title = "未命名闪卡";
+      c.title = "未命名 Card";
     c.subtitle = h.optString("headline", "") + "   " + h.optString("subline", "");
     c.subtitle = c.subtitle.trim();
     if (c.subtitle.isEmpty())
@@ -257,7 +366,10 @@ public class Viewer extends Activity {
     final float density = getResources().getDisplayMetrics().density;
     final LinearLayout bar = row(), details = new LinearLayout(Viewer.this);
     final TextView title = label(22, true), side = label(13, false), caption = label(14, false);
-    final Button open = button("打开闪卡", false), flip = button("翻面", false);
+    final Button open = button("打开 Card", false), flip = button("翻面", false);
+    final LinearLayout playlist = row();
+    final TextView track = label(13, false);
+    final Button previous = button("‹", false), play = button("播放", false), next = button("›", false);
     final Button lift = button("飞出到桌面", true);
     final View rule = new View(Viewer.this);
     boolean dragging, moved;
@@ -329,6 +441,18 @@ public class Viewer extends Activity {
       caption.setMinLines(2);
       caption.setPadding(0, dp(5), 0, dp(14));
       details.addView(caption, -1, -2);
+      playlist.addView(track, new LinearLayout.LayoutParams(0, -2, 1));
+      playlist.addView(previous, dp(36), dp(36));
+      playlist.addView(play, dp(62), dp(36));
+      playlist.addView(next, dp(36), dp(36));
+      previous.setContentDescription("上一首");
+      next.setContentDescription("下一首");
+      previous.setOnClickListener(v -> audio(-1));
+      play.setOnClickListener(v -> audio(0));
+      next.setOnClickListener(v -> audio(1));
+      playlist.setVisibility(GONE);
+      playlist.setPadding(0, 0, 0, dp(10));
+      details.addView(playlist, -1, -2);
       LinearLayout actions = row();
       actions.addView(lift, new LinearLayout.LayoutParams(0, dp(48), 1));
       LinearLayout.LayoutParams flipParams = new LinearLayout.LayoutParams(dp(90), dp(48));
@@ -345,6 +469,17 @@ public class Viewer extends Activity {
         return insets;
       });
     }
+    void audioRow() {
+      Card card = Foil.current;
+      boolean show = !loading && card != null && !card.tracks.isEmpty();
+      playlist.setVisibility(show ? VISIBLE : GONE);
+      if (!show) return;
+      int n = card.tracks.size();
+      previous.setVisibility(n > 1 ? VISIBLE : GONE);
+      next.setVisibility(n > 1 ? VISIBLE : GONE);
+      update(track, (n > 1 ? (trackIndex + 1) + "/" + n + "  " : "") + card.tracks.get(trackIndex).title);
+      update(play, preparing ? "…" : playing ? "暂停" : "播放");
+    }
     void position(View v, int x, int y, int width, int height) {
       v.measure(MeasureSpec.makeMeasureSpec(Math.max(0, width), MeasureSpec.EXACTLY),
           MeasureSpec.makeMeasureSpec(Math.max(0, height), MeasureSpec.EXACTLY));
@@ -358,6 +493,7 @@ public class Viewer extends Activity {
           h = height - y - getPaddingBottom();
       boolean wide = w > h && w >= dp(570);
       int gutter = dp(22), barH = dp(66), panelH = Math.min(dp(184), h / 3);
+      if (playlist.getVisibility() == VISIBLE) panelH = Math.min(dp(222), h - barH);
       int split = wide ? w - Math.min(dp(420), Math.max(dp(270), w * 43 / 100)) : 0;
       int span = Math.min(w - split - 2 * gutter, dp(492));
       int left = x + split + (w - split - span) / 2;
@@ -388,12 +524,12 @@ public class Viewer extends Activity {
       update(title, card == null ? "RuneCard" : card.title);
       update(side, floating ? "已悬浮" : Foil.reverse ? "背面" : "正面");
       update(caption,
-          loading             ? "正在展开闪卡…"
+          loading             ? "正在展开 Card…"
               : error != null ? error
               : floating      ? "返回桌面继续查看，轻触 × 收回。"
-              : card == null  ? "请选择闪卡"
+              : card == null  ? "请选择 Card"
                               : card.subtitle);
-      update(lift, floating ? "收回闪卡" : "飞出到桌面");
+      update(lift, floating ? "收回 Card" : "飞出到桌面");
       lift.setEnabled(ready || floating);
       flip.setEnabled(ready && !floating);
       flip.setAlpha(flip.isEnabled() ? 1f : .42f);
