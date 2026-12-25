@@ -64,6 +64,12 @@ class Vault : Activity() {
         stopped = false
     }
 
+    // A rapid Home / resume transition may cancel onStop before it runs.
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        lock()
+    }
+
     override fun onStop() {
         stopped = true
         lock()
