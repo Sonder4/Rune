@@ -1,11 +1,11 @@
-# Rune 闪卡 1.2.1 · Android
+# Rune 闪卡 1.3.0 · Android
 
 Android 8 及以上，支持 ARM64 和 x86_64。安装 RuneCard.apk 后，在文件管理器点击 .runecard 或在应用内选择「打开闪卡」。无需联网或全盘访问。仅展示，不校验或兑换密钥。仅在当前会话保留卡面。
 
 ## 使用
 
 - 轻触卡面翻面，拖动旋转，松手后自动回正。闲置后画面停稳，触摸恢复流光。
-- 点「悬浮」，首次在系统设置找到 Rune 闪卡，打开显示在其他应用上层，返回 App。按 Home 即可在桌面查看。
+- 点「飞出到桌面」，首次在系统设置找到 Rune 闪卡，打开显示在其他应用上层，返回 App。按 Home 即可在桌面查看。
 - 悬浮窗固定居中，拖卡面旋转，双指缩放。点 × 或「收回」结束前台服务。部分厂商可能限制后台运行或在敏感页面隐藏悬浮窗。
 - 系统关联使用 ACTION_VIEW，兼容 application/x-runecard、application/octet-stream 和 URI 中带 .runecard 后缀的文件。某些文件管理器隐藏后缀或阻止未知文件启动，可改用应用内选择。通用二进制类型可能让本应用出现在其他文件的候选列表，建议选「仅此一次」。
 
@@ -25,3 +25,5 @@ bash build.sh
 cd native
 RUNE_TEST_CARD=/path/to/fixture.runecard cargo test --release compare_desktop_pixels -- --ignored --nocapture
 ```
+
+新版与 Rune 保险库共用仓库根目录的 android-common/res。构建脚本直接读取 assets/rune-source.png，不再从示例闪卡生成图标。新版可覆盖安装同签名的旧版本。打开闪卡在右上角，翻面和飞出到桌面在下方。

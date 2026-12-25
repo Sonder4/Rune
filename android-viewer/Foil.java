@@ -64,7 +64,6 @@ final class Foil {
       throw new IOException();
     c.images = null;
 
-    c.accent = 0xff000000 | rgb;
     last = 0;
   }
   static void changed(Viewer.Card c) {

@@ -45,21 +45,25 @@ final class Gpu extends TextureView implements TextureView.SurfaceTextureListene
   private EGLSurface surface = EGL_NO_SURFACE;
   private int program;
   private FrameBudget budget = new FrameBudget();
-  private int framebuffer, renderbuffer, bufferW, bufferH;
+  private int framebuffer, scaledTexture, upscale, bufferW, bufferH;
   private void target(int w, int h) {
     if (framebuffer == 0) {
       int[] ids = new int[1];
       glGenFramebuffers(1, ids, 0);
       framebuffer = ids[0];
-      glGenRenderbuffers(1, ids, 0);
-      renderbuffer = ids[0];
+      glGenTextures(1, ids, 0);
+      scaledTexture = ids[0];
     }
     glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
     if (bufferW != w || bufferH != h) {
-      glBindRenderbuffer(GL_RENDERBUFFER, renderbuffer);
-      glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, w, h);
-      glFramebufferRenderbuffer(
-          GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, renderbuffer);
+      glActiveTexture(GL_TEXTURE8);
+      glBindTexture(GL_TEXTURE_2D, scaledTexture);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, null);
+      glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, scaledTexture, 0);
       need(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
       bufferW = w;
       bufferH = h;
@@ -116,7 +120,7 @@ final class Gpu extends TextureView implements TextureView.SurfaceTextureListene
     display = EGL_NO_DISPLAY;
     surface = EGL_NO_SURFACE;
     context = EGL_NO_CONTEXT;
-    framebuffer = renderbuffer = bufferW = bufferH = 0;
+    framebuffer = scaledTexture = bufferW = bufferH = 0;
     uploaded = -1;
     locations.clear();
   }
@@ -124,7 +128,7 @@ final class Gpu extends TextureView implements TextureView.SurfaceTextureListene
     if (!ok)
       throw new IllegalStateException("EGL " + eglGetError() + " GL " + glGetError());
   }
-  void attach(int type, String src) {
+  void attach(int program, int type, String src) {
     int sh = glCreateShader(type);
     glShaderSource(sh, src);
     glCompileShader(sh);
@@ -152,14 +156,27 @@ final class Gpu extends TextureView implements TextureView.SurfaceTextureListene
     glGetIntegerv(GL_MAJOR_VERSION, n, 0);
     need(n[0] >= 3);
     glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, n, 0);
-    need(n[0] >= 8);
+    need(n[0] >= 9);
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, n, 0);
     need(n[0] >= 2160);
+    // Sample the motion texture in a normal draw pass. Some GLES implementations
+    // present transparent frames when blitting an offscreen renderbuffer to a window.
+    upscale = glCreateProgram();
+    attach(upscale, GL_VERTEX_SHADER,
+        "#version 300 es\nout vec2 uv;void main(){uv=vec2(gl_VertexID&1,gl_VertexID>>1)*2.;gl_Position=vec4(uv*2.-1.,0.,1.);}");
+    attach(upscale, GL_FRAGMENT_SHADER,
+        "#version 300 es\nprecision highp float; in vec2 uv; uniform sampler2D frame; out vec4 result; void main(){result=texture(frame,uv);}");
+    glLinkProgram(upscale);
+    glGetProgramiv(upscale, GL_LINK_STATUS, n, 0);
+    if (n[0] == 0)
+      throw new IllegalStateException(glGetProgramInfoLog(upscale));
+    glUseProgram(upscale);
+    glUniform1i(glGetUniformLocation(upscale, "frame"), 8);
     program = glCreateProgram();
-    attach(GL_VERTEX_SHADER,
+    attach(program, GL_VERTEX_SHADER,
         "#version 300 es\nvoid main(){gl_Position=vec4(vec2(gl_VertexID&1,gl_VertexID>>1)*4.0-1.0,0.,1.);}");
     try (Scanner s = new Scanner(getContext().getAssets().open("card.frag"), "UTF-8")) {
-      attach(GL_FRAGMENT_SHADER, s.useDelimiter("\\A").next());
+      attach(program, GL_FRAGMENT_SHADER, s.useDelimiter("\\A").next());
     }
     glLinkProgram(program);
     glGetProgramiv(program, GL_LINK_STATUS, n, 0);
@@ -254,6 +271,7 @@ final class Gpu extends TextureView implements TextureView.SurfaceTextureListene
     i("glintCount", count);
     f("holoGain", card.gain);
     i("transparent", 1);
+    i("bgMode", 2); // Match the desktop viewer on white.
     need(glGetError() == GL_NO_ERROR);
     uploaded = generation;
   }
@@ -330,9 +348,11 @@ final class Gpu extends TextureView implements TextureView.SurfaceTextureListene
       orient(width);
       glDrawArrays(GL_TRIANGLES, 0, 3);
       if (scale < 1) {
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-        glBlitFramebuffer(0, 0, w, h, x0, y0, x0 + w0, y0 + h0, GL_COLOR_BUFFER_BIT, GL_LINEAR);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(x0, y0, w0, h0);
+        glUseProgram(upscale);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glUseProgram(program);
       }
       need(glGetError() == GL_NO_ERROR && eglSwapBuffers(display, surface));
       return flags;

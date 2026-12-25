@@ -913,7 +913,10 @@ void main() {
     float auraR = length(auraDelta);
     float auraTr = aura * (1.0 - smoothstep(0.72, 1.12, auraR)) * inSafe;
     vec3 auraTrCol = u_auraCol * auraTr * 0.85;
-    float shTr = (groundSh > 0.02 ? groundSh : 0.0) * inSafe;
+    // Soften the contact shadow before it reaches the edge of the transparent surface.
+    vec2 insetPx = 0.5 * u_res - abs(pxBase);
+    float edgeFade = smoothstep(0.0, 0.11*u_res.x, min(insetPx.x, insetPx.y));
+    float shTr = groundSh * 0.78 * edgeFade;
     float shOnly = clamp(shTr * (1.0 - trCardA), 0.0, 0.60);
     float bgTrA = clamp(auraTr * 0.65 + shTr * 0.78, 0.0, 0.88);
     vec3 compRgb = auraTrCol * (1.0 - shOnly) * (1.0 - trCardA) + trCardCol * trCardA;
@@ -925,7 +928,7 @@ void main() {
     float pfM = max(pfS.r, max(pfS.g, pfS.b));
     compA = clamp(max(compA, pfM), 0.0, 1.0);
     compRgb = min(compRgb + pfS, vec3(compA));
-    if (compA < 0.015) {
+    if (compA < 0.002) {
       fragColor = vec4(0.0);
     } else {
       fragColor = vec4(compRgb,compA)*u_alpha;

@@ -24,7 +24,6 @@ public class Viewer extends Activity {
     byte[][] images;
     JSONObject scene;
     String title = "月落群山", subtitle = "示例闪卡  ·  轻触翻面，拖动看流光";
-    int accent = 0xff7763bc;
     float gain = 1;
   }
   byte[] art(int id) throws IOException {
@@ -90,8 +89,7 @@ public class Viewer extends Activity {
   public void onCreate(Bundle b) {
     super.onCreate(b);
     Foil.owners++;
-    getWindow().setStatusBarColor(0xff100f19);
-    getWindow().setNavigationBarColor(0xff100f19);
+
     stage = new Stage();
     setContentView(stage);
     if (Foil.current == null)
@@ -252,148 +250,188 @@ public class Viewer extends Activity {
     c.gain = (float) Math.max(0, Math.min(2, h.optDouble("holo_gain", 1)));
     return c;
   }
+  // Keep the 3D canvas transparent. Native controls sit above it and remain accessible.
   class Stage extends Gpu.Host {
-    Paint p = new Paint(3);
-    RectF face = new RectF(), openButton = new RectF(), flipButton = new RectF(),
-          floatButton = new RectF();
-    float density = getResources().getDisplayMetrics().density, x0, y0;
-    int target;
-    boolean moved;
+    final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+    final RectF face = new RectF();
+    final float density = getResources().getDisplayMetrics().density;
+    final LinearLayout bar = row(), details = new LinearLayout(Viewer.this);
+    final TextView title = label(22, true), side = label(13, false), caption = label(14, false);
+    final Button open = button("打开闪卡", false), flip = button("翻面", false);
+    final Button lift = button("飞出到桌面", true);
+    final View rule = new View(Viewer.this);
+    boolean dragging, moved;
+    float startX, startY;
+    int dp(int size) {
+      return Math.round(size * density);
+    }
+    LinearLayout row() {
+      LinearLayout b = new LinearLayout(Viewer.this);
+      b.setGravity(Gravity.CENTER_VERTICAL);
+      return b;
+    }
+    TextView label(int size, boolean bold) {
+      TextView v = new TextView(Viewer.this);
+      v.setTextSize(size);
+      v.setTextColor(getColor(bold ? R.color.ink : R.color.muted));
+      if (bold)
+        v.setTypeface(Typeface.DEFAULT_BOLD);
+      v.setEllipsize(android.text.TextUtils.TruncateAt.END);
+      v.setMaxLines(1);
+      return v;
+    }
+    Button button(String text, boolean primary) {
+      Button btn = new Button(Viewer.this);
+      btn.setText(text);
+      btn.setAllCaps(false);
+      btn.setBackgroundResource(primary ? R.drawable.rune_primary : R.drawable.rune_secondary);
+      btn.setTextColor(primary ? Color.WHITE : getColor(R.color.ink));
+      btn.setTextSize(15);
+      btn.setTypeface(primary ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+      btn.setStateListAnimator(null);
+      btn.setMinWidth(0);
+      btn.setMinimumWidth(0);
+      btn.setPadding(0, 0, 0, 0);
+      btn.setSingleLine();
+      return btn;
+    }
     Stage() {
       super(Viewer.this);
+      setBackgroundColor(Color.WHITE);
       setClickable(true);
+      ImageView dog = new ImageView(Viewer.this);
+      dog.setImageResource(R.drawable.rune_dog);
+      dog.setOutlineProvider(new ViewOutlineProvider() {
+        @Override
+        public void getOutline(View view, Outline out) {
+          out.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(7));
+        }
+      });
+      dog.setClipToOutline(true);
+      bar.addView(dog, dp(31), dp(31));
+      TextView brand = label(19, true);
+      brand.setText("RuneCard");
+      brand.setPadding(dp(10), 0, 0, 0);
+      bar.addView(brand, new LinearLayout.LayoutParams(0, -2, 1));
+      open.setTextSize(14);
+      bar.addView(open, dp(94), dp(40));
+      addView(bar);
+      rule.setBackgroundColor(getColor(R.color.line));
+      addView(rule);
+      details.setOrientation(LinearLayout.VERTICAL);
+      details.setGravity(Gravity.CENTER_VERTICAL);
+      LinearLayout heading = row();
+      heading.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+      side.setPadding(dp(12), 0, 0, 0);
+      heading.addView(side);
+      details.addView(heading, -1, -2);
+      caption.setMaxLines(2);
+      caption.setMinLines(2);
+      caption.setPadding(0, dp(5), 0, dp(14));
+      details.addView(caption, -1, -2);
+      LinearLayout actions = row();
+      actions.addView(lift, new LinearLayout.LayoutParams(0, dp(48), 1));
+      LinearLayout.LayoutParams flipParams = new LinearLayout.LayoutParams(dp(90), dp(48));
+      flipParams.leftMargin = dp(10);
+      actions.addView(flip, flipParams);
+      details.addView(actions, -1, -2);
+      addView(details);
+      open.setOnClickListener(v -> pick());
+      lift.setOnClickListener(v -> toggle());
+      flip.setOnClickListener(v -> performClick());
+      setOnApplyWindowInsetsListener((v, insets) -> {
+        setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
+            insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+        return insets;
+      });
     }
-    void flip() {
-      Foil.input(4, 0, 0);
+    void position(View v, int x, int y, int width, int height) {
+      v.measure(MeasureSpec.makeMeasureSpec(Math.max(0, width), MeasureSpec.EXACTLY),
+          MeasureSpec.makeMeasureSpec(Math.max(0, height), MeasureSpec.EXACTLY));
+      v.layout(x, y, x + width, y + height);
     }
-    void label(Canvas canvas, String text, float x, float y, float size, int color, boolean bold,
-        float width) {
-      p.setColor(color);
-      p.setTextSize(size);
-      p.setTextAlign(Paint.Align.CENTER);
-      p.setTypeface(bold ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-      if (p.measureText(text) > width)
-        text = text.substring(0, p.breakText(text, true, width - size, null)) + "…";
-      canvas.drawText(text, x, y - (p.descent() + p.ascent()) / 2, p);
+    @Override
+    protected void onLayout(boolean changed, int l, int t, int r, int b) {
+      int width = r - l, height = b - t;
+      position(gpu, 0, 0, width, height);
+      int x = getPaddingLeft(), y = getPaddingTop(), w = width - x - getPaddingRight(),
+          h = height - y - getPaddingBottom();
+      boolean wide = w > h && w >= dp(570);
+      int gutter = dp(22), barH = dp(66), panelH = Math.min(dp(184), h / 3);
+      int split = wide ? w - Math.min(dp(420), Math.max(dp(270), w * 43 / 100)) : 0;
+      int span = Math.min(w - split - 2 * gutter, dp(492));
+      int left = x + split + (w - split - span) / 2;
+      position(bar, left, y, span, barH);
+      int bottom = y + h;
+      if (wide) {
+        position(rule, x + split, y + dp(22), 1, h - dp(44));
+        position(details, left, y + barH, span, h - barH);
+      } else {
+        position(rule, left, bottom - panelH, span, 1);
+        position(details, left, bottom - panelH, span, panelH);
+      }
+      float aw = wide ? split : w, ah = wide ? h : h - panelH - barH;
+      float cx = x + aw / 2, cy = y + (wide ? 0 : barH) + ah / 2;
+      float bw = Math.max(1, Math.min(dp(445), Math.min(aw * .78f, ah * .607f)));
+      face.set(cx - bw / 2, cy - bw * 2 / 3, cx + bw / 2, cy + bw * 2 / 3);
+      place(cx, cy, bw, Floating.active == null);
     }
-    void star(Canvas canvas, float x, float y, float r) {
-      Path s = new Path();
-      s.moveTo(x, y - r);
-      s.quadTo(x, y, x + r, y);
-      s.quadTo(x, y, x, y + r);
-      s.quadTo(x, y, x - r, y);
-      s.quadTo(x, y, x, y - r);
-      canvas.drawPath(s, p);
+    void update(TextView v, String s) {
+      if (!android.text.TextUtils.equals(v.getText(), s))
+        v.setText(s);
     }
     @Override
     public void onDraw(Canvas canvas) {
-      Card card = Foil.current == null ? new Card() : Foil.current;
-      float d = density, w = getWidth() / d, h = getHeight() / d;
-      canvas.save();
-      canvas.scale(d, d);
-      float top =
-          getRootWindowInsets() == null ? 0 : getRootWindowInsets().getSystemWindowInsetTop() / d;
-      float bottom = getRootWindowInsets() == null
-          ? 0
-          : getRootWindowInsets().getSystemWindowInsetBottom() / d;
-      canvas.translate(0, top);
-      h -= top + bottom;
-      boolean landscape = w > h;
-      float cx = landscape ? w * .28f : w / 2, cy = landscape ? h * .5f : h * .46f;
-      float bw = Math.min(landscape ? w * .43f : w * .79f, landscape ? h * .62f : (h - 242) * .75f);
-      bw = Math.max(80, Math.min(bw, 490));
-      float bh = bw * 4 / 3;
-      face.set(cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2);
-      place(cx * d, (cy + top) * d, bw * d, Floating.active == null);
-      canvas.drawColor(0xff100f19);
-      p.setShader(new RadialGradient(
-          cx, cy, w * .81f, 0x88000000 | (card.accent & 0xffffff), 0, Shader.TileMode.CLAMP));
-      canvas.drawRect(0, 0, w, h, p);
-      p.setShader(null);
-      Random rng = new Random(94);
-      for (int i = 0; i < 80; i++) {
-        p.setColor(0x55ffe9cb);
-        star(canvas, rng.nextFloat() * w, rng.nextFloat() * h, i % 10 == 0 ? 4 : 1);
-      }
-      float mx = landscape ? w * .76f : cx, span = Math.min(landscape ? w * .4f : w - 48, 420);
-      float bar = landscape ? h * .16f : Math.min(44, h * .061f);
-      float left = mx - span / 2, right = mx + span / 2;
-      p.setColor(0xffffdda1);
-      star(canvas, left + 9, bar, 12);
-      star(canvas, left + 18, bar - 8, 4);
-      label(canvas, "Rune", left + 53, bar, 21, 0xfffff4e3, true, 63);
-      label(canvas, Foil.reverse ? "背  面   /   02" : "正  面   /   01", right - 36, bar, 11,
-          0xffded8e5, false, 80);
-      if (Floating.active == null)
-        Foil.paint(canvas, face, p);
-
-      float y = landscape ? h * .44f : (face.bottom + h - 89) / 2 - 12;
-      label(canvas, card.title, mx, y, 24, 0xfffff6e8, true, span);
-      String line = Floating.active != null ? "按 Home 键返回桌面，轻触 × 收回"
-          : loading                         ? "正在展开闪卡…"
-          : error != null                   ? error
-                                            : card.subtitle;
-      label(
-          canvas, line, mx, y + 34, 13, error != null ? 0xffffaa91 : 0xffcec7dc, false, span + 12);
-      float base = landscape ? h * .79f : h - 52;
-      openButton.set(left, base - 26, left + span * .43f, base + 26);
-      flipButton.set(openButton.right + 8, base - 26, left + span * .69f, base + 26);
-      floatButton.set(flipButton.right + 8, base - 26, right, base + 26);
-      p.setColor(0xffffe2af);
-      canvas.drawRoundRect(openButton, 26, 26, p);
-      p.setColor(0xff302d40);
-      canvas.drawRoundRect(flipButton, 26, 26, p);
-      p.setColor(0xff473b59);
-      canvas.drawRoundRect(floatButton, 26, 26, p);
-      label(canvas, "＋ 打开闪卡", openButton.centerX(), base, 15, 0xff2b2030, true,
-          openButton.width());
-      label(
-          canvas, "↻ 翻面", flipButton.centerX(), base, 14, 0xfffff5e8, false, flipButton.width());
-      label(canvas, Floating.active == null ? "↗ 悬浮" : "↙ 收回", floatButton.centerX(), base, 14,
-          0xffffe2b2, true, floatButton.width());
-      canvas.restore();
+      Card card = Foil.current;
+      boolean floating = Floating.active != null;
+      boolean ready = card != null && !loading;
+      update(title, card == null ? "RuneCard" : card.title);
+      update(side, floating ? "已悬浮" : Foil.reverse ? "背面" : "正面");
+      update(caption,
+          loading             ? "正在展开闪卡…"
+              : error != null ? error
+              : floating      ? "返回桌面继续查看，轻触 × 收回。"
+              : card == null  ? "请选择闪卡"
+                              : card.subtitle);
+      update(lift, floating ? "收回闪卡" : "飞出到桌面");
+      lift.setEnabled(ready || floating);
+      flip.setEnabled(ready && !floating);
+      flip.setAlpha(flip.isEnabled() ? 1f : .42f);
+      place(face.centerX(), face.centerY(), face.width(), !floating);
+      if (!floating)
+        Foil.paint(canvas, face, paint);
     }
     @Override
     public boolean onTouchEvent(MotionEvent e) {
-      float x = e.getX() / density,
-            y = (e.getY() - getRootWindowInsets().getSystemWindowInsetTop()) / density;
+      float x = e.getX(), y = e.getY();
       switch (e.getActionMasked()) {
         case MotionEvent.ACTION_DOWN:
-          x0 = x;
-          y0 = y;
+          if (Floating.active != null || Foil.current == null || !face.contains(x, y))
+            return false;
+          dragging = true;
           moved = false;
-          target = Floating.active == null && face.contains(x, y) ? 1
-              : openButton.contains(x, y)                         ? 2
-              : flipButton.contains(x, y)                         ? 3
-              : floatButton.contains(x, y)                        ? 4
-                                                                  : 0;
-          if (target == 1)
-            Foil.pointer(1, x, y, face);
+          startX = x;
+          startY = y;
+          Foil.pointer(1, x, y, face);
           break;
         case MotionEvent.ACTION_MOVE:
-          if (Math.hypot(x - x0, y - y0) > 7)
-            moved = true;
-          if (target == 1) {
+          if (dragging) {
+            moved |= Math.hypot(x - startX, y - startY) > dp(7);
             if (moved)
               Foil.pointer(0, x, y, face);
           }
           break;
         case MotionEvent.ACTION_UP:
-          if (target == 1)
+          if (dragging) {
             Foil.pointer(2, x, y, face);
-          if (!moved) {
-            if (target == 4)
-              toggle();
-            if (target == 2)
-              pick();
-            if (target == 1 || target == 3)
+            if (!moved)
               performClick();
           }
+          // Clear desktop hover after the last touch.
         case MotionEvent.ACTION_CANCEL:
-          if (target == 1)
+          if (dragging)
             Foil.pointer(3, x, y, face);
-          target = 0;
-          invalidate();
+          dragging = false;
           break;
       }
       return true;
@@ -401,7 +439,8 @@ public class Viewer extends Activity {
     @Override
     public boolean performClick() {
       super.performClick();
-      flip();
+      if (Floating.active == null)
+        Foil.input(4, 0, 0);
       return true;
     }
   }

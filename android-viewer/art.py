@@ -30,4 +30,3 @@ for i in range(16):
  x,y=450+145*math.cos(a),600+145*math.sin(a)
  d.ellipse((x-181,y-181,x+181,y+181),outline=gold,width=2)
 star(450,600,94);frame();im.save('res/drawable/reverse.png')
-im.crop((0,150,900,1050)).resize((192,192)).save('res/drawable/icon.png')
