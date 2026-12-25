@@ -4,6 +4,15 @@
 
 A Windows-focused launcher for running multiple official ChatGPT desktop instances with isolated login profiles and process-scoped network routes.
 
+## Android
+
+Two independent Android projects are available in this repository.
+
+- [Rune Cards](android-viewer/) opens layered `.runecard` files offline. It supports touch rotation, a centered floating card and OpenGL ES 3 rendering with a CPU fallback.
+- [Rune Vault preview](android-vault/app/) stores logins and TOTP entries in a local KDBX 4.1 database. It uses its own app sandbox and does not request overlay or network access. The preview has not undergone an independent security audit. Keep your existing authenticator and recovery methods.
+
+Each project has its own build instructions and signing key. Neither is included in the Windows installer.
+
 ## What it does
 
 - Creates one user-data-dir and one CODEX_HOME per account profile.
